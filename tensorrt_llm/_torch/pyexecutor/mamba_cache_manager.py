@@ -323,10 +323,7 @@ class PythonMambaCacheManager(BaseResourceManager):
         self._allocate_cache_blocks(request_ids)
 
     def free_resources(self, request: LlmRequest):
-        request_id = request.py_request_id
-        if request_id in self.mamba_cache_index:
-            block = self.mamba_cache_index.pop(request_id)
-            self.mamba_cache_free_blocks.append(block)
+        self.mamba_impl.free_cache_block(request.py_request_id)
 
     def add_dummy_requests(self, request_ids: List[int], **kwargs):
         # For CUDA graph dummy requests, the blocks will be allocated
@@ -346,12 +343,10 @@ class PythonMambaCacheManager(BaseResourceManager):
         ]
 
     def get_conv_states(self, layer_idx: int) -> torch.Tensor:
-        layer_offset = self.mamba_layer_offsets[layer_idx]
-        return self.conv_states[layer_offset]
+        return self.mamba_impl.get_conv_states(layer_idx)
 
     def get_ssm_states(self, layer_idx: int) -> torch.Tensor:
-        layer_offset = self.mamba_layer_offsets[layer_idx]
-        return self.ssm_states[layer_offset]
+        return self.mamba_impl.get_ssm_states(layer_idx)
 
     def get_intermediate_ssm_states(self,
                                     layer_idx: int) -> Optional[torch.Tensor]:
