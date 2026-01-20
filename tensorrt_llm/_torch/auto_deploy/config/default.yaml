@@ -138,6 +138,9 @@ transforms:
     stage: post_load_fusion
     expect_mem_change: true
     backend: trtllm
+  fuse_hf_fp8_moe:
+    stage: post_load_fusion
+    enabled: true
   fuse_nvfp4_moe:
     stage: post_load_fusion
     expect_mem_change: true
