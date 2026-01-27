@@ -87,13 +87,14 @@ transforms:
     stage: sharding
     simple_shard_only: false
     sharding_source: ['manual', 'factory', 'heuristic']
+    dist_mapping: {'tp': 4, 'moe_tp': 2, 'moe_ep': 2}
     support_partial_config: true
-    sharding_dims: ['tp', 'ep', 'bmm']
+    sharding_dims: ['TP','EP']
+    enable_attention_dp: true
     shard_all_unprocessed: true
     allreduce_strategy: 'NCCL'
     dist_backend: auto
     requires_shape_prop: true
-    enable_attention_dp: false
   sharding_transform_executor:
     stage: sharding
     run_shape_prop: true
