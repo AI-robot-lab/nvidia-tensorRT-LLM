@@ -51,8 +51,8 @@ def _run_ep_shard_job(
         {
             "detect_sharding": {
                 "stage": "sharding",
-                "TP_sharding_source": ["heuristic"],
-                "sharding_dims": ["EP"],
+                "sharding_scope": ["ep"],
+                "tp_sharding_source": [],
                 "enable_attention_dp": enable_attention_dp,
             },
             "sharding_transform_executor": {
@@ -60,20 +60,36 @@ def _run_ep_shard_job(
             },
         },
     )(None, gm)
-
+    all_nodes = list(gm_transformed.graph.nodes)
+    print(f"all_nodes:\n{[(n, n.target) for n in all_nodes]}\n")
     if enable_attention_dp:
-        op_expected = torch.ops.auto_deploy.torch_dist_all_to_all
-    else:
-        op_expected = torch.ops.auto_deploy.torch_dist_all_reduce
+        # attention-dp + MoE EP-only all-to-all does not insert explicit
+        # communication nodes. Instead, trtllm_moe uses MoEAlltoAll internally.
+        # Instead, check if input argument to MoE node, `enable_alltoall` is true
+        def transform_check(gm):
+            # get MoE node
+            moe_nodes = [n for n in gm.graph.nodes if is_op(n, torch.ops.auto_deploy.torch_moe)]
+            assert len(moe_nodes) == 1, f"Expected 1 MoE node, got {len(moe_nodes)}"
+            moe_node = moe_nodes[0]
+            return moe_node.kwargs["enable_alltoall"] == (world_size > 1)
 
+        skip_output_assert = False
+    else:
+
+        def transform_check(gm):
+            return any(
+                is_op(n, torch.ops.auto_deploy.torch_dist_all_reduce) for n in gm.graph.nodes
+            ) == (world_size > 1)
+
+        skip_output_assert = False
     run_test_transformed_gm(
         model,
         x,
         gm_transformed,
-        check_transformed_graph=lambda gm: any(is_op(n, op_expected) for n in gm.graph.nodes)
-        == (world_size > 1),
+        check_transformed_graph=transform_check,
         _get_expected_num_params=partial(_get_expected_num_params, rank, world_size),
         test_load_hook=False,
+        skip_output_assert=skip_output_assert,
     )
 
 
@@ -127,7 +143,8 @@ def _run_pattern_detection_job(num_experts: int, rank: int, world_size: int) -> 
         {
             "detect_sharding": {
                 "stage": "sharding",
-                "TP_sharding_source": ["heuristic"],
+                "sharding_scope": ["ep"],
+                "tp_sharding_source": [],
             },
         },
     )
@@ -152,6 +169,8 @@ def test_ep_shard(device_count: int, num_experts: int, enable_attention_dp: bool
     )
 
 
+# Note: EP pattern detection is invariant to enable_attention_dp:
+# it is only relevant in the executor to insert the right ops.
 @pytest.mark.parametrize("world_size", [1, 8])
 @pytest.mark.parametrize("num_experts", [3, 8])
 def test_sharding_pattern_detection(world_size: int, num_experts: int):
@@ -201,7 +220,8 @@ def test_llama4_stacked_moe_pattern_detection():
         {
             "detect_sharding": {
                 "stage": "sharding",
-                "TP_sharding_source": ["heuristic"],
+                "sharding_scope": ["ep"],
+                "tp_sharding_source": [],
             },
         },
     )

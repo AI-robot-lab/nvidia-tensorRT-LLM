@@ -81,29 +81,15 @@ class ShardingSource(Enum):
     MANUAL = "manual"
 
 
-class ShardingDim(IntEnum):
-    """Enum for sharding dimension."""
+class ShardingScope(Enum):
+    """
+    Enum for sharding dimension/scope.
+    Currently, only TP, EP, and BMM are supported.
+    """
 
-    # NOTE: The order of the dimensions matters:
-    # ordered from the outermost to the innermost dimension.
-    # Example: TP(2) + EP(2) + DP(2) = 8 ranks
-    # | rank | DP | EP | TP |
-    # | 0    | 0  | 0  | 0  |
-    # | 1    | 0  | 0  | 1  |
-    # | 2    | 0  | 1  | 0  |
-    # | 3    | 0  | 1  | 1  |
-    # | 4    | 1  | 0  | 0  |
-    # | 5    | 1  | 0  | 1  |
-    # | 6    | 1  | 1  | 0  |
-    # | 7    | 1  | 1  | 1  |
-    # It assumes that the closer ranks are physically closer
-    # e.g., on the same multi-gpu node.
-    # If desired, the order can be changed by reordering the dimensions.
-    PP = 0  # Pipeline parallelism
-    DP = 1  # Data parallelism
-    EP = 2  # Expert parallelism
-    SP = 3  # Sequence parallelism
-    TP = 4  # Tensor parallelism
+    TP = "tp"  # Tensor parallelism
+    EP = "ep"  # Expert parallelism
+    BMM = "bmm"  # BMM parallelism
 
 
 class SplitDimension(IntEnum):
@@ -151,15 +137,15 @@ class ShardingTransformConfig(TransformConfig):
     manual_config: Dict[str, Any] = Field(default_factory=dict)
     simple_shard_only: bool = Field(default=False)
     support_partial_config: bool = Field(default=True)
-    TP_sharding_source: List[ShardingSource] = Field(
+    tp_sharding_source: List[ShardingSource] = Field(
         default_factory=lambda: [
             ShardingSource.MANUAL,
             ShardingSource.FACTORY,
             ShardingSource.HEURISTIC,
         ]
     )
-    sharding_dims: List[ShardingDim] = Field(
-        default_factory=lambda: [ShardingDim.TP, ShardingDim.EP]
+    sharding_scope: List[ShardingScope] = Field(
+        default_factory=lambda: [ShardingScope.TP, ShardingScope.EP]
     )
     shard_all_unprocessed: bool = Field(
         default=True,
@@ -346,25 +332,25 @@ class ShardingTransformConfig(TransformConfig):
         """Convert string names like 'AUTO' to AllReduceStrategy enum."""
         return validate_allreduce_strategy(v)
 
-    @field_validator("sharding_dims", mode="before")
+    @field_validator("sharding_scope", mode="before")
     @classmethod
-    def _validate_sharding_dims(cls, v):
-        """Allow enum tags like 'TP'/'EP' in config files."""
+    def _validate_sharding_scope(cls, v):
+        """Allow enum tags like 'tp'/'ep' in config files."""
         if v is None:
             return v
-        if isinstance(v, (str, int, ShardingDim)):
+        if isinstance(v, (str, int, ShardingScope)):
             v = [v]
         if not isinstance(v, list):
             return v
         normalized = []
         for item in v:
-            if isinstance(item, ShardingDim):
+            if isinstance(item, ShardingScope):
                 normalized.append(item)
                 continue
             if isinstance(item, str):
-                key = item.strip().upper()
-                if key in ShardingDim.__members__:
-                    normalized.append(ShardingDim[key])
+                key = item.strip().lower()
+                if key in ShardingScope.__members__:
+                    normalized.append(ShardingScope[key])
                     continue
             normalized.append(item)
         return normalized
@@ -1000,6 +986,23 @@ class Sharding(BaseTransform):
 
         info = TransformInfo(skipped=True, num_matches=0, is_clean=True, has_valid_shapes=True)
         ad_logger.info(MappingSerializer.print_grid(config.mapping))
+
+        # =============================
+        # ======== EP sharding ========
+        # Only heuristics (pattern matcher) is supported. Sharding config for EP is not supported.
+        if ShardingScope.EP in config.sharding_scope:
+            ad_logger.info("Running autodeploy EP sharding heuristics")
+            info += detect_ep_shard(gm, transform_container)
+        if ShardingScope.BMM in config.sharding_scope:
+            # While BMM nodes are most likely used for MoE (e.g. LLama4),
+            # technically, this is a different transformation.
+            ad_logger.info("Running autodeploy BMM sharding heuristics")
+            info += detect_dp_bmm_shard(gm, transform_container)
+
+        # =============================
+        # ======== TP sharding ========
+        if ShardingScope.TP not in config.sharding_scope:
+            return gm, info
         if config.mapping.enable_attention_dp:
             # only MoE all-to-all sharding is supported in attention DP mode
             # we already enforced 1D sharding (TP=1, EP=world_size) in init_mapping
@@ -1007,52 +1010,34 @@ class Sharding(BaseTransform):
                 "Attention DP is enabled. Skipping TP sharding, only MoE-all-to-all"
                 + " sharding is allowed."
             )
-            if ShardingDim.EP in config.sharding_dims:
-                info += detect_ep_shard(gm, transform_container)
-        else:
-            ad_logger.info(
-                f"Using allreduce strategy: {config.allreduce_strategy.name}, dist backend: {config.dist_backend}"
-            )
-            # === TP sharding ===
-            # for TP sharding, we may have three different sharding sources:
-            # manual, factory, and/or heuristics.
-            for source in config.TP_sharding_source:
-                if source == ShardingSource.FACTORY:
-                    if len(config.factory_config) == 0:
-                        ad_logger.debug(
-                            "No factory config found. Skipping sharding from factory config"
-                        )
-                        continue
-                    ad_logger.info("Applying sharding from factory config")
-                    info += detect_sharding_from_config(
-                        gm, transform_container, ShardingSource.FACTORY
-                    )
-                elif source == ShardingSource.MANUAL:
-                    if len(config.manual_config) == 0:
-                        ad_logger.debug(
-                            "No manual config found. Skipping sharding from manual config"
-                        )
-                        continue
-                    ad_logger.info("Applying sharding from manual config")
-                    info += detect_sharding_from_config(
-                        gm, transform_container, ShardingSource.MANUAL
-                    )
+            return gm, info
 
-                elif source == ShardingSource.HEURISTIC:
-                    ad_logger.info(
-                        f"Running autodeploy sharding heuristics: {config.sharding_dims}"
+        ad_logger.info(
+            f"Using allreduce strategy: {config.allreduce_strategy.name}, dist backend: {config.dist_backend}"
+        )
+        # for TP sharding, we may have three different sharding sources:
+        # manual, factory, and/or heuristics. The stack up, but the order is important:
+        # consecutive TP sharding transforms cannot override transforms from previous sources,
+        # they can only apply to yet-unsharded nodes.
+        for source in config.tp_sharding_source:
+            if source == ShardingSource.FACTORY:
+                if len(config.factory_config) == 0:
+                    ad_logger.debug(
+                        "No factory config found. Skipping sharding from factory config"
                     )
-                    # run TP sharding across ranks
-                    if ShardingDim.TP in config.sharding_dims:
-                        info += detect_column_row_shard(gm, transform_container)
+                    continue
+                ad_logger.info("Applying sharding from factory config")
+                info += detect_sharding_from_config(gm, transform_container, ShardingSource.FACTORY)
+            elif source == ShardingSource.MANUAL:
+                if len(config.manual_config) == 0:
+                    ad_logger.debug("No manual config found. Skipping sharding from manual config")
+                    continue
+                ad_logger.info("Applying sharding from manual config")
+                info += detect_sharding_from_config(gm, transform_container, ShardingSource.MANUAL)
 
-            # === EP sharding ===
-            # this is independent of sharding config. Currently,
-            # only heuristics (pattern matcher) is supported.
-            if ShardingDim.EP in config.sharding_dims:
-                info += detect_ep_shard(gm, transform_container)
-                info += detect_dp_bmm_shard(gm, transform_container)
-
+            elif source == ShardingSource.HEURISTIC:
+                ad_logger.info("Running autodeploy TP sharding heuristics")
+                info += detect_column_row_shard(gm, transform_container)
         return gm, info
 
 
@@ -1694,7 +1679,7 @@ def _insert_sharded_moe(
     node.args = tuple(args)
     node.kwargs = new_kwargs
 
-    ad_logger.debug(
+    ad_logger.info(
         f"Sharded MoE node {node.name}: enable_alltoall={enable_alltoall}, ep_size={ep_size}, "
         f"tp_size={tp_size}, enable_attention_dp={config.enable_attention_dp}"
     )
@@ -1704,49 +1689,52 @@ def _insert_sharded_moe(
         # Non-all-to-all paradigm: add collective ops for TP reduction
         # =====================================================================================
         if config.enable_attention_dp:
-            # TP-only with attention-DP (dp_tp_only=True):
-            # Tokens are DP-distributed, but experts are NOT EP-sharded (ep_size=1).
-            # We need to:
-            # 1. allgather tokens from all ranks BEFORE MoE (so each rank sees all tokens)
-            # 2. reducescatter AFTER MoE (reduce TP partials AND scatter back to original ranks)
-            #
-            # This replaces all-to-all dispatch/combine with static allgather/reducescatter.
-            # Benefits: perfect load balance, static NCCL patterns, no dynamic buffers.
+            # TODO: The Attention-DP + MoE TP-only sharding is not supported yet.
+            raise NotImplementedError("Attention-DP + MoE TP-only sharding is not supported yet.")
 
-            # Get the input node (hidden states)
-            input_node = args[0]
-            selected_experts_node = args[1]
-            routing_weights_node = args[2]
+            # # TP-only with attention-DP (dp_tp_only=True):
+            # # Tokens are DP-distributed, but experts are NOT EP-sharded (ep_size=1).
+            # # We need to:
+            # # 1. allgather tokens from all ranks BEFORE MoE (so each rank sees all tokens)
+            # # 2. reducescatter AFTER MoE (reduce TP partials AND scatter back to original ranks)
+            # #
+            # # This replaces all-to-all dispatch/combine with static allgather/reducescatter.
+            # # Benefits: perfect load balance, static NCCL patterns, no dynamic buffers.
 
-            # Insert allgather for all token-dimension tensors BEFORE the MoE node
-            # TODO: Consider fusing these three allgathers into one batched collective
-            with gm.graph.inserting_before(node):
-                # Allgather hidden states
-                allgather_input = gm.graph.call_function(
-                    config.dist_ops.all_gather,
-                    args=(input_node,),
-                    kwargs={"dim": 0},  # Gather along token dimension
-                )
-                # Allgather selected_experts
-                allgather_experts = gm.graph.call_function(
-                    config.dist_ops.all_gather,
-                    args=(selected_experts_node,),
-                    kwargs={"dim": 0},  # Gather along token dimension
-                )
-                # Allgather routing_weights
-                allgather_weights = gm.graph.call_function(
-                    config.dist_ops.all_gather,
-                    args=(routing_weights_node,),
-                    kwargs={"dim": 0},  # Gather along token dimension
-                )
+            # # Get the input node (hidden states)
+            # input_node = args[0]
+            # selected_experts_node = args[1]
+            # routing_weights_node = args[2]
 
-            # Update MoE node to use allgathered inputs
-            args[0] = allgather_input
-            args[1] = allgather_experts
-            args[2] = allgather_weights
-            node.args = tuple(args)
+            # # Insert allgather for all token-dimension tensors BEFORE the MoE node
+            # # TODO: Consider fusing these three allgathers into one batched collective
+            # with gm.graph.inserting_before(node):
+            #     # Allgather hidden states
+            #     allgather_input = gm.graph.call_function(
+            #         config.dist_ops.all_gather,
+            #         args=(input_node,),
+            #         kwargs={"dim": 0},  # Gather along token dimension
+            #     )
+            #     # Allgather selected_experts
+            #     allgather_experts = gm.graph.call_function(
+            #         config.dist_ops.all_gather,
+            #         args=(selected_experts_node,),
+            #         kwargs={"dim": 0},  # Gather along token dimension
+            #     )
+            #     # Allgather routing_weights
+            #     allgather_weights = gm.graph.call_function(
+            #         config.dist_ops.all_gather,
+            #         args=(routing_weights_node,),
+            #         kwargs={"dim": 0},  # Gather along token dimension
+            #     )
 
-            # Insert reducescatter AFTER the MoE node
+            # # Update MoE node to use allgathered inputs
+            # args[0] = allgather_input
+            # args[1] = allgather_experts
+            # args[2] = allgather_weights
+            # node.args = tuple(args)
+
+            # # Insert reducescatter AFTER the MoE node
             # with gm.graph.inserting_after(node):
             #     reducescatter_node = gm.graph.call_function(
             #         config.dist_ops.reduce_scatter,
@@ -1755,80 +1743,6 @@ def _insert_sharded_moe(
             #     )
             #     node.replace_all_uses_with(reducescatter_node)
             #     reducescatter_node.replace_input_with(reducescatter_node, node)
-
-            # TP-only + attention-DP: all-reduce + local mask
-            # 1. All-reduce to sum TP partials across all ranks
-            # with gm.graph.inserting_after(node):
-            #     dist_node = gm.graph.call_function(
-            #         config.dist_ops.all_reduce,
-            #         args=(node, allreduce_strategy),
-            #     )
-
-            # 2. Mask to restore DP-sharded distribution (each rank keeps its tokens)
-            dist_node = node
-            with gm.graph.inserting_after(dist_node):
-                # Get batch size from all-reduce output
-                batch_size_node = gm.graph.call_method("size", args=(dist_node, 0))
-
-                # pad the all-reduce output to make it divisible by world_size
-            with gm.graph.inserting_after(batch_size_node):
-                # Calculate padding needed to make batch divisible by world_size
-                remainder_node = gm.graph.call_function(
-                    operator.mod, args=(batch_size_node, config.mapping.world_size)
-                )
-            with gm.graph.inserting_after(remainder_node):
-                pad_size_node = gm.graph.call_function(
-                    operator.sub, args=(config.mapping.world_size, remainder_node)
-                )
-            with gm.graph.inserting_after(pad_size_node):
-                pad_size_node = gm.graph.call_function(
-                    operator.mod, args=(pad_size_node, config.mapping.world_size)
-                )
-
-                # Get other dimensions
-            with gm.graph.inserting_after(pad_size_node):
-                dim1_node = gm.graph.call_method("size", args=(dist_node, 1))
-            # with gm.graph.inserting_after(dim1_node):
-            #     dim2_node = gm.graph.call_method("size", args=(dist_node, 2))
-            with gm.graph.inserting_after(dim1_node):
-                # Pad if needed
-                pad_tensor_node = gm.graph.call_method(
-                    "new_zeros", args=(dist_node, (pad_size_node, dim1_node))
-                )
-            with gm.graph.inserting_after(pad_tensor_node):
-                padded_node = gm.graph.call_function(
-                    torch.ops.aten.cat.default, args=((dist_node, pad_tensor_node), 0)
-                )
-            with gm.graph.inserting_after(padded_node):
-                # Calculate this rank's slice indices
-                padded_batch_size_node = gm.graph.call_function(
-                    operator.add, args=(batch_size_node, pad_size_node)
-                )
-            with gm.graph.inserting_after(padded_batch_size_node):
-                local_batch_size_node = gm.graph.call_function(
-                    operator.floordiv, args=(padded_batch_size_node, config.mapping.world_size)
-                )
-            with gm.graph.inserting_after(local_batch_size_node):
-                local_batch_start_node = gm.graph.call_function(
-                    operator.mul, args=(local_batch_size_node, config.mapping.rank)
-                )
-            with gm.graph.inserting_after(local_batch_start_node):
-                local_batch_end_node = gm.graph.call_function(
-                    operator.add, args=(local_batch_start_node, local_batch_size_node)
-                )
-
-            with gm.graph.inserting_after(local_batch_end_node):
-                # Slice to get this rank's portion
-                mask_node = gm.graph.call_function(
-                    torch.ops.aten.slice.Tensor,
-                    args=(padded_node, 0, local_batch_start_node, local_batch_end_node, 1),
-                )
-
-            # Replace uses of the original MoE node with the masked output
-            node.replace_all_uses_with(mask_node)
-            # # Fix dist_node to use node (not mask_node) as input
-            batch_size_node.replace_input_with(mask_node, dist_node)
-            padded_node.replace_input_with(mask_node, dist_node)
         else:
             # Standard TP with all_reduce:
             # No attention-DP, so tokens are NOT distributed across ranks.
@@ -2237,52 +2151,58 @@ def _process_mla_sharding(
 
 def _determine_fused_weight_dims(
     linear_nodes: List[Node],
-) -> None:
+) -> None | Tuple[int, ...]:
     """
     Determine the fused weight dims for the given linear nodes and subgraph nodes.
     """
-    if len(linear_nodes) != 1:
-        return None
-    linear_node = linear_nodes[0]
     fused_weight_dims = None
-    if len(linear_nodes) == 1:
-        linear_node = linear_nodes[0]
-        # check if there are split nodes in the subgraph. They may indicate fused weights (e.g., QKV)
-        linear_split_users = list(
-            filtered_nodes(linear_node.users, ops=torch.ops.aten.split_with_sizes)
+    # check if there are split nodes in the subgraph. They may indicate fused weights (e.g., QKV)
+    split_nodes = list(
+        filtered_nodes(
+            [u for n in linear_nodes for u in n.users], ops=[torch.ops.aten.split_with_sizes]
         )
-        linear_slice_users = list(filtered_nodes(linear_node.users, ops=torch.ops.aten.slice))
-        linear_chunk_users = list(filtered_nodes(linear_node.users, ops=torch.ops.aten.chunk))
-        if len(linear_split_users) > 0:
-            assert len(linear_split_users) == 1, (
-                "Expecting exactly one split node for fused weights"
-            )
-            fused_weight_dims = linear_split_users[0].args[1]
+    )
+    slice_nodes = list(
+        filtered_nodes([u for n in linear_nodes for u in n.users], ops=[torch.ops.aten.slice])
+    )
+    chunk_nodes = list(
+        filtered_nodes([u for n in linear_nodes for u in n.users], ops=[torch.ops.aten.chunk])
+    )
 
-        elif len(linear_slice_users) > 0:
-            # we are probably in fused QKV case with single linear node and 3 slice nodes
-            assert all(s.args[1] == 2 for s in linear_slice_users), (
-                "Expecting slice nodes to slice tensor over dim=2"
-            )
-            fused_weight_dims = [s.args[3] - s.args[2] for s in linear_slice_users]
-            assert fused_weight_dims, "fused weight dims cannot be empty"
-            weight_dim = linear_node.meta["val"].shape[2]
-            if sum(fused_weight_dims) != weight_dim:
-                if fused_weight_dims[-1] > weight_dim:
-                    fused_weight_dims[-1] = weight_dim - sum(fused_weight_dims[:-1])
-                else:
-                    ad_logger.warning(
-                        f"Fused weight dims {fused_weight_dims} do not sum to weight dim {weight_dim}. Skipping."
-                    )
-                    return
+    # if any of these exists, only one linear node is expected
+    if len(split_nodes) > 0 or len(slice_nodes) > 0 or len(chunk_nodes) > 0:
+        assert len(linear_nodes) == 1, "Expecting exactly one linear node for fused weights"
+        linear_node = linear_nodes[0]
+    else:
+        return None
 
-        elif len(linear_chunk_users) > 0:
-            assert len(linear_chunk_users) == 1, (
-                "Expecting exactly one chunk node for fused weights"
-            )
-            num_chunks = linear_chunk_users[0].args[1]
-            weight_dim = linear_node.meta["val"].shape[2]
-            fused_weight_dims = [weight_dim // num_chunks] * num_chunks
+    if len(split_nodes) > 0:
+        assert len(split_nodes) == 1, "Expecting exactly one split node for fused weights"
+        fused_weight_dims = split_nodes[0].args[1]
+
+    if len(slice_nodes) > 0:
+        # we are probably in fused QKV case with single linear node and 3 slice nodes
+        assert all(
+            s.args[1] == 2 for s in filtered_nodes(linear_node.users, ops=torch.ops.aten.slice)
+        ), "Expecting slice nodes to slice tensor over dim=2"
+        fused_weight_dims = [s.args[3] - s.args[2] for s in linear_node.users]
+        weight_dim = shape(linear_node)[2]
+        if sum(fused_weight_dims) != weight_dim:
+            if fused_weight_dims[-1] > weight_dim:
+                fused_weight_dims[-1] = weight_dim - sum(fused_weight_dims[:-1])
+            else:
+                ad_logger.warning(
+                    f"Fused weight dims {fused_weight_dims} do not sum to weight dim {weight_dim}. Skipping."
+                )
+                return None
+    if len(chunk_nodes) > 0:
+        assert len(chunk_nodes) == 1, "Expecting exactly one chunk node for fused weights"
+        num_chunks = chunk_nodes[0].args[1]
+        weight_dim = shape(linear_node)[2]
+        fused_weight_dims = [weight_dim // num_chunks] * num_chunks
+    if fused_weight_dims is not None:
+        fused_weight_dims = tuple(fused_weight_dims)
+    return fused_weight_dims
 
 
 def _find_upstream_qk_proj(node: Node, gm: GraphModule) -> Optional[str]:

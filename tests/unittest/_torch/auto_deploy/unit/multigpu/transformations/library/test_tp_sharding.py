@@ -333,7 +333,8 @@ def _run_sharding_execution_job(
         {
             "detect_sharding": {
                 "stage": "sharding",
-                "TP_sharding_source": ["heuristic"],
+                "sharding_scope": ["tp"],
+                "tp_sharding_source": ["heuristic"],
             },
             "sharding_transform_executor": {
                 "stage": "sharding",
@@ -623,7 +624,8 @@ def _run_pattern_detection_job(
         {
             "detect_sharding": {
                 "stage": "sharding",
-                "TP_sharding_source": ["heuristic"],
+                "sharding_scope": ["tp"],
+                "tp_sharding_source": ["heuristic"],
             },
         },
     )

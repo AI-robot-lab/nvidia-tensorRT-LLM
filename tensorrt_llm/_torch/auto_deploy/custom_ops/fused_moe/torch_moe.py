@@ -359,7 +359,7 @@ def torch_quant_fp8_moe(
 
         mlps = [make_fp8_mlp(i) for i in range(len(w1_weight))]
 
-    return _template_moe(x, selected_experts, routing_weights, mlps)
+    return _template_moe(x, selected_experts, routing_weights, mlps, apply_routing_on_input)
 
 
 @torch_quant_fp8_moe.register_fake
@@ -510,7 +510,7 @@ def torch_quant_nvfp4_moe(
 
         mlps = [make_fp4_mlp(i) for i in range(len(w1_weight))]
 
-    return _template_moe(x, selected_experts, routing_weights, mlps)
+    return _template_moe(x, selected_experts, routing_weights, mlps, apply_routing_on_input)
 
 
 @torch_quant_nvfp4_moe.register_fake

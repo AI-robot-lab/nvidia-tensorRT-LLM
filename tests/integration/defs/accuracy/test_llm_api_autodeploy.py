@@ -240,8 +240,8 @@ class TestNemotronMOE(LlmapiAccuracyTestHarness):
             "cuda_graph_batch_sizes": [1, 2, 4, 8, 16, 32, 64, 128],
             "transforms": {
                 "detect_sharding": {
-                    "TP_sharding_source": ['factory', 'heuristic'],
-                    "sharding_dims": ['EP'],
+                    "sharding_scope": ['tp', 'ep'],
+                    "tp_sharding_source": ['factory', 'heuristic'],
                 },
                 "multi_stream_moe": {
                     "stage": "compile",
@@ -340,8 +340,8 @@ class TestNemotronSuperV3(LlmapiAccuracyTestHarness):
             "cuda_graph_batch_sizes": [1, 2, 4, 8, 16, 32, 64, 128],
             "transforms": {
                 "detect_sharding": {
-                    "TP_sharding_source": ['factory', 'heuristic'],
-                    "sharding_dims": ['EP'],
+                    "tp_sharding_source": ['factory', 'heuristic'],
+                    "sharding_scope": ['ep'],
                 },
             }
         }
