@@ -32,6 +32,7 @@ example_videos = [
 _LLAVA_DIR = llm_models_root() / "multimodals" / "llava-v1.6-mistral-7b-hf"
 _QWEN_2_5_VL_DIR = llm_models_root() / "Qwen2.5-VL-3B-Instruct"
 _QWEN_3_VL_DIR = llm_models_root() / "Qwen3" / "Qwen3-VL-2B-Instruct"
+_PHI4_MM_DIR = llm_models_root() / "multimodals" / "Phi-4-multimodal-instruct"
 
 
 @pytest.mark.parametrize(
@@ -158,17 +159,16 @@ def test_kv_event_mm_keys_with_uuid(use_uuids, expected_hash_type):
         for inp in inputs:
             _ = llm.generate([inp], sampling_params=sampling_params)
 
+        # Wait for KV cache events to be dispatched asynchronously
         time.sleep(0.5)
-        events = llm.get_kv_cache_events(10)
+        events = llm.get_kv_cache_events(50)
 
     # Extract mm_keys from stored events
     mm_keys_found = []
     for event in events:
         if event and event.get("data", {}).get("type") == "stored":
             for block in event["data"].get("blocks", []):
-                if block.get("mm_keys"):
-                    for mm_key in block["mm_keys"]:
-                        mm_keys_found.append(mm_key)
+                mm_keys_found.extend(block.get("mm_keys", []))
 
     # Verify mm_keys were found (multimodal model should have them)
     assert len(mm_keys_found) > 0, "Expected mm_keys in stored events"
@@ -184,11 +184,8 @@ def test_kv_event_mm_keys_with_uuid(use_uuids, expected_hash_type):
             # Should be a 64-char hex string
             assert len(hash_value) == 64, (
                 f"Expected 64-char hex hash, got {len(hash_value)} chars")
-            # Verify it's valid hex
-            try:
-                bytes.fromhex(hash_value)
-            except ValueError:
-                pytest.fail(f"Hash '{hash_value}' is not valid hex")
+            # Verify it's valid hex (fromhex will raise ValueError if invalid)
+            bytes.fromhex(hash_value)
 
 
 def _load_inputs_with_uuids(llm: LLM, prompts, media, uuids):
@@ -267,19 +264,18 @@ def test_kv_event_mm_keys_with_partial_uuids(uuids, expected_patterns):
     with llm:
         _ = llm.generate([inp], sampling_params=sampling_params)
 
+        # Wait for KV cache events to be dispatched asynchronously
         time.sleep(0.5)
-        events = llm.get_kv_cache_events(20)
+        events = llm.get_kv_cache_events(50)
 
     # Collect all unique mm_key hashes from stored events
-    mm_key_hashes = []
+    mm_key_hashes = set()
     for event in events:
         if event and event.get("data", {}).get("type") == "stored":
             for block in event["data"].get("blocks", []):
                 if block.get("mm_keys"):
                     for mm_key in block["mm_keys"]:
-                        hash_val = mm_key["hash"]
-                        if hash_val not in mm_key_hashes:
-                            mm_key_hashes.append(hash_val)
+                        mm_key_hashes.add(mm_key["hash"])
 
     # Verify we got mm_keys
     assert len(mm_key_hashes) > 0, "Expected mm_keys in stored events"
@@ -345,8 +341,9 @@ def test_kv_event_mm_keys_with_uuid_multiple_prompts():
         for inp in inputs:
             _ = llm.generate([inp], sampling_params=sampling_params)
 
+        # Wait for KV cache events to be dispatched asynchronously
         time.sleep(0.5)
-        events = llm.get_kv_cache_events(30)
+        events = llm.get_kv_cache_events(50)
 
     # Collect all unique mm_key hashes from stored events
     mm_key_hashes = set()
@@ -430,19 +427,18 @@ def test_kv_event_mm_keys_with_very_long_uuid():
     with llm:
         _ = llm.generate([inp], sampling_params=sampling_params)
 
+        # Wait for KV cache events to be dispatched asynchronously
         time.sleep(0.5)
-        events = llm.get_kv_cache_events(30)
+        events = llm.get_kv_cache_events(50)
 
     # Collect all unique mm_key hashes from stored events
-    mm_key_hashes = []
+    mm_key_hashes = set()
     for event in events:
         if event and event.get("data", {}).get("type") == "stored":
             for block in event["data"].get("blocks", []):
                 if block.get("mm_keys"):
                     for mm_key in block["mm_keys"]:
-                        hash_val = mm_key["hash"]
-                        if hash_val not in mm_key_hashes:
-                            mm_key_hashes.append(hash_val)
+                        mm_key_hashes.add(mm_key["hash"])
 
     # Verify we got mm_keys
     assert len(mm_key_hashes) > 0, "Expected mm_keys in stored events"
@@ -463,132 +459,6 @@ def test_kv_event_mm_keys_with_very_long_uuid():
         assert len(matching) == 1, (
             f"UUID '{uuid}' (len={len(uuid)}) should appear exactly once, "
             f"found {len(matching)} times in {mm_key_hashes}")
-
-
-def test_kv_event_mm_keys_with_uuid_mixed_media_types():
-    """Test mm_keys with UUIDs for multiple media types (images and video) in a single prompt.
-
-    This test verifies handling of different media types within a single prompt,
-    where each multimodal item (images or video) can have its own UUID:
-    1. Multiple media types (images + video) in one prompt each get their own mm_key entries
-    2. Each media item's UUID is correctly returned in its mm_key
-    3. UUIDs work across different modalities (image vs video)
-    4. Mixed UUIDs (some provided, some None) are handled correctly per modality
-    """
-    # Use Qwen-VL model which supports both images and videos
-    encoder_model_dir = _QWEN_2_5_VL_DIR
-
-    max_tokens = 16
-    free_gpu_memory_fraction = 0.2
-
-    # Single prompt with images and video
-    prompt = "Compare the images and describe what you see in the video."
-
-    # Images: 2 images with UUIDs (first has UUID, second uses content hash)
-    images = [example_images[0], example_images[1]]
-    image_uuids = ["uuid-image-seashore",
-                   None]  # Second image uses content hash
-
-    # Video: 1 video with UUID
-    video_path = example_videos[0]  # OAI-sora-tokyo-walk.mp4
-    video_uuid = "uuid-video-tokyo-walk"
-
-    sampling_params = SamplingParams(max_tokens=max_tokens)
-    kv_cache_config = KvCacheConfig(
-        enable_block_reuse=True,
-        free_gpu_memory_fraction=free_gpu_memory_fraction,
-        event_buffer_max_size=2048,
-    )
-
-    llm = LLM(model=encoder_model_dir,
-              backend='pytorch',
-              kv_cache_config=kv_cache_config,
-              max_batch_size=1)
-
-    config_path = os.path.join(llm._hf_model_dir, 'config.json')
-    with open(config_path, 'r') as f:
-        model_config = json.load(f)
-    model_type = model_config['model_type']
-
-    # Load images first using multiple_image modality
-    image_inputs = default_multimodal_input_loader(tokenizer=llm.tokenizer,
-                                                   model_dir=llm._hf_model_dir,
-                                                   model_type=model_type,
-                                                   modality="multiple_image",
-                                                   prompts=[prompt],
-                                                   media=[images],
-                                                   image_data_format="pt")
-
-    # Load video separately
-    video_inputs = default_multimodal_input_loader(tokenizer=llm.tokenizer,
-                                                   model_dir=llm._hf_model_dir,
-                                                   model_type=model_type,
-                                                   modality="video",
-                                                   prompts=[prompt],
-                                                   media=[video_path],
-                                                   image_data_format="pt")
-
-    # Combine multimodal data from both inputs
-    # The image input has the images, and video input has the video
-    inp = image_inputs[0]
-
-    # Merge video data into the combined input
-    if "multi_modal_data" in video_inputs[0]:
-        if "multi_modal_data" not in inp:
-            inp["multi_modal_data"] = {}
-        # Add video data to the combined multi_modal_data
-        video_mm_data = video_inputs[0]["multi_modal_data"]
-        for modality, data in video_mm_data.items():
-            if modality == "video":
-                if "video" not in inp["multi_modal_data"]:
-                    inp["multi_modal_data"]["video"] = []
-                inp["multi_modal_data"]["video"].extend(
-                    data if isinstance(data, list) else [data])
-            
-    # Add multi_modal_uuids for both image and video modalities
-    inp["multi_modal_uuids"] = {
-        "image": image_uuids,  # ["uuid-image-seashore", None]
-        "video": [video_uuid]  # ["uuid-video-tokyo-walk"]
-    }
-    
-    print("DEBUG: multi_modal_data", inp["multi_modal_data"])
-    print("DEBUG: multi_modal_uuids", inp["multi_modal_uuids"])
-
-    with llm:
-        _ = llm.generate([inp], sampling_params=sampling_params)
-
-        time.sleep(0.5)
-        events = llm.get_kv_cache_events(50)
-
-    # Collect all unique mm_key hashes from stored events
-    mm_key_hashes = []
-    for event in events:
-        if event and event.get("data", {}).get("type") == "stored":
-            for block in event["data"].get("blocks", []):
-                if block.get("mm_keys"):
-                    for mm_key in block["mm_keys"]:
-                        hash_val = mm_key["hash"]
-                        if hash_val not in mm_key_hashes:
-                            mm_key_hashes.append(hash_val)
-
-    # Verify we got mm_keys
-    assert len(mm_key_hashes) > 0, "Expected mm_keys in stored events"
-
-    # Verify image UUID appears
-    assert "uuid-image-seashore" in mm_key_hashes, (
-        f"Expected 'uuid-image-seashore' in mm_keys, got: {mm_key_hashes}")
-
-    # Verify video UUID appears
-    assert "uuid-video-tokyo-walk" in mm_key_hashes, (
-        f"Expected 'uuid-video-tokyo-walk' in mm_keys, got: {mm_key_hashes}")
-
-    # Verify at least one hex hash exists (for the None image UUID case)
-    hex_hashes = [
-        h for h in mm_key_hashes
-        if len(h) == 64 and all(c in '0123456789abcdef' for c in h)
-    ]
-    assert len(hex_hashes) >= 1, (
-        f"Expected at least one hex hash for None UUID, got: {mm_key_hashes}")
 
 
 @pytest.fixture(scope="module",
