@@ -180,6 +180,7 @@ def trtllm_moe_fused(
     quant_scales = []
 
     # Determine activation type
+
     activation_type = ActivationType.Swiglu
     if is_gated_mlp:
         # Gated MLP uses Silu: silu(x @ w1.T) * (x @ w3.T)
@@ -257,21 +258,20 @@ def trtllm_moe_fused(
             kernel_fn=kernel_fn,
         )
 
-    else:
-        # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates (from sharding.py),
-        # routing weights for remote experts are zeroed, all_reduce is added after this op
-        return torch.ops.trtllm.fused_moe(
-            x,
-            selected_experts,
-            routing_weights,
-            fc1_expert_weights=w3_w1_stacked_weight,
-            fc1_expert_biases=None,
-            fc2_expert_weights=w2_stacked_weight,
-            fc2_expert_biases=None,
-            output_dtype=x.dtype,
-            quant_scales=quant_scales,
-            activation_type=activation_type,
-        )[0].view(x_shape)
+    # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates (from sharding.py),
+    # routing weights for remote experts are zeroed, all_reduce is added after this op
+    return torch.ops.trtllm.fused_moe(
+        x,
+        selected_experts,
+        routing_weights,
+        fc1_expert_weights=w3_w1_stacked_weight,
+        fc1_expert_biases=None,
+        fc2_expert_weights=w2_stacked_weight,
+        fc2_expert_biases=None,
+        output_dtype=x.dtype,
+        quant_scales=quant_scales,
+        activation_type=activation_type,
+    )[0].view(x_shape)
 
 
 @trtllm_moe_fused.register_fake
@@ -354,7 +354,7 @@ def trtllm_quant_fp8_moe_fused(
     """
 
     _validate_mlp_style_and_act_fn(is_gated_mlp, act_fn)
-    activation_type = ActivationType.Swiglu if act_fn == ActivationType.Silu else act_fn
+    act_fn = ActivationType.Swiglu if act_fn == ActivationType.Silu else act_fn
 
     # Store original shape and flatten to 2D
     x_shape = x.shape
@@ -380,7 +380,7 @@ def trtllm_quant_fp8_moe_fused(
 
     # Ensure contiguous tensors
     selected_experts = selected_experts.int().contiguous()
-    routing_weights = routing_weights.to(torch.float32).contiguous()
+    routing_weights = routing_weights.contiguous()
 
     # Deserialize mapping and determine all-to-all mode
     mapping = MappingSerializer.deserialize(mapping_config) if mapping_config else None
@@ -418,7 +418,7 @@ def trtllm_quant_fp8_moe_fused(
                 enable_alltoall=True,
                 tuner_num_tokens=max_num_tokens,
                 tuner_top_k=top_k,
-                activation_type=activation_type,
+                activation_type=act_fn,
                 use_deepseek_fp8_block_scale=False,
                 use_w4_group_scaling=False,
                 use_int8_woq_per_channel=False,
@@ -437,23 +437,23 @@ def trtllm_quant_fp8_moe_fused(
             kernel_fn=kernel_fn,
         )
 
-    else:
-        # Note! Outputting Float8_e4m3fn directly is not currently supported
-        output = torch.ops.trtllm.fused_moe(
-            x_q_fp8,
-            selected_experts,
-            routing_weights,
-            fc1_expert_weights=fc1_expert_weights,
-            fc1_expert_biases=None,
-            fc2_expert_weights=fc2_expert_weights.contiguous(),
-            fc2_expert_biases=None,
-            output_dtype=x.dtype,
-            quant_scales=quant_scales,
-            activation_type=activation_type,
-        )
+    # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates.
+    # Note! Outputting Float8_e4m3fn directly is not currently supported
+    output = torch.ops.trtllm.fused_moe(
+        x_q_fp8,
+        selected_experts,
+        routing_weights,
+        fc1_expert_weights=fc1_expert_weights,
+        fc1_expert_biases=None,
+        fc2_expert_weights=fc2_expert_weights.contiguous(),
+        fc2_expert_biases=None,
+        output_dtype=x.dtype,
+        quant_scales=quant_scales,
+        activation_type=act_fn,
+    )
 
-        # Restore original shape
-        return output[0].view(x_shape)
+    # Restore original shape
+    return output[0].view(x_shape)
 
 
 @trtllm_quant_fp8_moe_fused.register_fake
@@ -529,20 +529,15 @@ def trtllm_quant_nvfp4_moe_fused(
     assert fc2_weight_blockscale_fp8.ndim == 3, "fc2_weight_blockscale_fp8 must be 3D"
 
     _validate_mlp_style_and_act_fn(is_gated_mlp, act_fn)
-    activation_type = ActivationType.Swiglu if act_fn == ActivationType.Silu else act_fn
+    act_fn = ActivationType.Swiglu if act_fn == ActivationType.Silu else act_fn
 
-    # Store original shape and flatten to 2D
-    x_shape = x.shape
-    x2d = x.view(-1, x_shape[-1])
-
-    # Quantize input to FP4
     if x.dtype in (torch.float16, torch.bfloat16):
         x_q_fp4, input_blockscale = torch.ops.trtllm.fp4_quantize(
-            x2d, fc1_act_global_scale, TRTLLM_NVFP4_SCALING_VECTOR_SIZE
+            x, fc1_act_global_scale, TRTLLM_NVFP4_SCALING_VECTOR_SIZE
         )
         output_dtype = x.dtype
     else:
-        x_q_fp4 = x2d
+        x_q_fp4 = x
         input_blockscale = None
         output_dtype = x.dtype
 
@@ -558,10 +553,6 @@ def trtllm_quant_nvfp4_moe_fused(
         fc2_weight_blockscale_fp8.view(torch.int32),  # 4 FP8 as packed int32; [E, H, I / 16 / 4]
         fc2_alpha,  # torch.float32; [E]
     ]
-
-    # Ensure contiguous tensors
-    selected_experts = selected_experts.to(torch.int32).contiguous()
-    routing_weights = routing_weights.to(torch.float32).contiguous()
 
     # Deserialize mapping and determine all-to-all mode
     mapping = MappingSerializer.deserialize(mapping_config) if mapping_config else None
@@ -602,7 +593,7 @@ def trtllm_quant_nvfp4_moe_fused(
                 enable_alltoall=True,
                 tuner_num_tokens=max_num_tokens,
                 tuner_top_k=top_k,
-                activation_type=activation_type,
+                activation_type=act_fn,
                 use_deepseek_fp8_block_scale=False,
                 use_w4_group_scaling=False,
                 use_int8_woq_per_channel=False,
@@ -616,32 +607,32 @@ def trtllm_quant_nvfp4_moe_fused(
 
         return _run_moe_with_alltoall(
             x=x_q_fp4,
-            x_original_shape=x_shape,
-            selected_experts=selected_experts,
-            routing_weights=routing_weights,
+            x_original_shape=x.shape,
+            selected_experts=selected_experts.to(torch.int32),
+            routing_weights=routing_weights.to(torch.float32),
             fc1_weights=fc1_expert_weights_fp4,
             mapping_config=mapping_config,
             kernel_fn=kernel_fn,
             extra_payloads=extra_payloads,
         )
 
-    else:
-        trtllm_output = torch.ops.trtllm.fused_moe(
-            x_q_fp4.view(torch.long),
-            selected_experts,
-            routing_weights,
-            # Groups of 16 FP4 weight elements are packed as a single int64 element (see isNvfp4Quant in moeOp.cpp)
-            fc1_expert_weights=fc1_expert_weights_fp4.view(torch.long),
-            fc1_expert_biases=None,
-            fc2_expert_weights=fc2_expert_weights_fp4.view(torch.long),
-            fc2_expert_biases=None,
-            output_dtype=output_dtype,
-            quant_scales=quant_scales,
-            input_sf=input_blockscale,
-            activation_type=activation_type,
-        )[0].view(x_shape)
+    # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates.
+    trtllm_output = torch.ops.trtllm.fused_moe(
+        x_q_fp4.view(torch.long),
+        selected_experts.to(torch.int32),
+        routing_weights.to(torch.float32),
+        # Groups of 16 FP4 weight elements are packed as a single int64 element (see isNvfp4Quant in moeOp.cpp)
+        fc1_expert_weights=fc1_expert_weights_fp4.view(torch.long),
+        fc1_expert_biases=None,
+        fc2_expert_weights=fc2_expert_weights_fp4.view(torch.long),
+        fc2_expert_biases=None,
+        output_dtype=output_dtype,
+        quant_scales=quant_scales,
+        input_sf=input_blockscale,
+        activation_type=act_fn,
+    )[0].view(x.shape)
 
-        return trtllm_output
+    return trtllm_output
 
 
 @trtllm_quant_nvfp4_moe_fused.register_fake

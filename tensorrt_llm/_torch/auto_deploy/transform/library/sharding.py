@@ -343,8 +343,6 @@ class ShardingTransformConfig(TransformConfig):
             normalized.append(item)
         return normalized
 
-    dist_backend: DistBackend = Field(default=DistBackend.AUTO)
-
 
 class ShardingTransformInfo(BaseModel, ABC):
     """Abstract base class for transformation configurations."""
@@ -1544,38 +1542,46 @@ def _insert_sharded_moe(
     # Shard expert weights
     # =====================================================================================
     def get_partition(lst, world_size, rank):
-        """Partition a list of experts/scales across ranks."""
-        n = len(lst)
-        size_per_rank = n // world_size
-        start = rank * size_per_rank
-        # Last rank gets any remainder
-        end = n if (rank == world_size - 1) else start + size_per_rank
-        return lst[start:end], lst[:start] + lst[end:]
+        num_experts = len(lst)
+        expert_size_per_partition = num_experts // world_size
+        expert_start = rank * expert_size_per_partition
+        # For num_experts % world_size != 0 case,
+        # assign the last (num_experts % world_size) experts to the last rank
+        expert_end = (
+            num_experts if (rank == world_size - 1) else expert_start + expert_size_per_partition
+        )
+
+        return lst[expert_start:expert_end], lst[:expert_start] + lst[expert_end:]
 
     w_up_list_sharded, w_up_list_to_remove = get_partition(args[3], ep_size, ep_rank)
     w_down_list_sharded, w_down_list_to_remove = get_partition(args[4], ep_size, ep_rank)
     w_gate_list_sharded, w_gate_list_to_remove = get_partition(args[5], ep_size, ep_rank)
 
+    # if tp_size > 1, we do 2D EP+TP sharding.
     if tp_size > 1:
-        for w in w_up_list_sharded + w_gate_list_sharded:
+        # we add TP sharding of all expert weights.
+        for w_up in w_up_list_sharded + w_gate_list_sharded:
             shard_weight_tensor(
                 gm=gm,
-                weight_tensor=gm.get_parameter(w.target),
-                param_key=w.target,
+                weight_tensor=gm.get_parameter(w_up.target),
+                param_key=w_up.target,
                 dim=SplitDimension.COLUMN,
                 rank=tp_rank,
                 world_size=tp_size,
             )
-        for w in w_down_list_sharded:
+        # here we don't need to add all-reduce: it's enough to have
+        # just one all-reduce after the whole EP+TP sharded MoE node.
+        for w_down in w_down_list_sharded:
             shard_weight_tensor(
                 gm=gm,
-                weight_tensor=gm.get_parameter(w.target),
-                param_key=w.target,
+                weight_tensor=gm.get_parameter(w_down.target),
+                param_key=w_down.target,
                 dim=SplitDimension.ROW,
                 rank=tp_rank,
                 world_size=tp_size,
             )
 
+    # -- Update args --
     args[3] = w_up_list_sharded
     args[4] = w_down_list_sharded
     args[5] = w_gate_list_sharded
@@ -1584,7 +1590,7 @@ def _insert_sharded_moe(
     # Shard scales for quantized ops
     # =====================================================================================
     scales_to_remove = []
-    for i in range(len(scale_names) * 3):  # 3 weight types (w1, w2, w3) per scale
+    for i in range(len(scale_names) * 3):  # 3 layers (w1, w2, w3) × #scale_names per layer
         sharded, to_remove = get_partition(args[6 + i], ep_size, ep_rank)
         args[6 + i] = sharded
         scales_to_remove.extend(to_remove)
