@@ -70,8 +70,6 @@ def _run_ep_shard_job(
             assert len(moe_nodes) == 1, f"Expected 1 MoE node, got {len(moe_nodes)}"
             moe_node = moe_nodes[0]
             return moe_node.kwargs["enable_alltoall"] == (world_size > 1)
-
-        skip_output_assert = False
     else:
 
         def transform_check(gm):
@@ -79,7 +77,6 @@ def _run_ep_shard_job(
                 is_op(n, torch.ops.auto_deploy.torch_dist_all_reduce) for n in gm.graph.nodes
             ) == (world_size > 1)
 
-        skip_output_assert = False
     run_test_transformed_gm(
         model,
         x,
@@ -87,7 +84,6 @@ def _run_ep_shard_job(
         check_transformed_graph=transform_check,
         _get_expected_num_params=partial(_get_expected_num_params, rank, world_size),
         test_load_hook=False,
-        skip_output_assert=skip_output_assert,
     )
 
 
