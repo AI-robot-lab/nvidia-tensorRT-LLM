@@ -296,8 +296,11 @@ class TestNemotronMOE(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.parametrize("world_size", [1, 2, 4])
-    def test_nvfp4(self, world_size):
+    @pytest.mark.parametrize("enable_attention_dp", [False, True])
+    def test_nvfp4(self, world_size, enable_attention_dp):
         kwargs = self.get_default_kwargs()
+        kwargs["transforms"]["detect_sharding"][
+            "enable_attention_dp"] = enable_attention_dp
         with AutoDeployLLM(model=self.MODEL_PATH_NVFP4,
                            tokenizer=self.MODEL_PATH_NVFP4,
                            world_size=world_size,
