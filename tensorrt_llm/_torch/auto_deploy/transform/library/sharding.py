@@ -30,7 +30,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from torch.fx import GraphModule, Node
 
 from tensorrt_llm._torch.auto_deploy.utils.mapping_utils import MappingSerializer
-from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.mapping import Mapping
 
 from .....functional import AllReduceStrategy
@@ -122,7 +121,6 @@ class DistOps(BaseModel):
 
     all_gather: Any = Field(description="All-gather operation for the selected backend")
     all_reduce: Any = Field(description="All-reduce operation for the selected backend")
-    reduce_scatter: Any = Field(description="Reduce-scatter operation for the selected backend")
 
 
 ########################################################
@@ -175,12 +173,6 @@ class ShardingTransformConfig(TransformConfig):
 
     mapping: Mapping = Field(default_factory=Mapping)
 
-    max_num_tokens: int = Field(
-        default=0,
-        description="Maximum number of tokens (max_batch_size * max_seq_len) extracted from "
-        "SequenceInfo during transform. Used for MoE all-to-all workspace allocation.",
-    )
-
     dist_backend: DistBackend = Field(
         default=DistBackend.AUTO,
         description="Distributed backend to use. Options: AUTO (automatic selection), "
@@ -214,14 +206,12 @@ class ShardingTransformConfig(TransformConfig):
             self.dist_ops = DistOps(
                 all_gather=torch.ops.auto_deploy.trtllm_dist_all_gather.default,
                 all_reduce=torch.ops.auto_deploy.trtllm_dist_all_reduce.default,
-                reduce_scatter=torch.ops.auto_deploy.trtllm_dist_reduce_scatter.default,
             )
         elif backend == "torch":
             # Force PyTorch distributed ops
             self.dist_ops = DistOps(
                 all_gather=torch.ops.auto_deploy.torch_dist_all_gather.default,
                 all_reduce=torch.ops.auto_deploy.torch_dist_all_reduce.default,
-                reduce_scatter=torch.ops.auto_deploy.torch_dist_reduce_scatter.default,
             )
         else:  # auto
             # Automatically select based on availability
@@ -230,14 +220,12 @@ class ShardingTransformConfig(TransformConfig):
                 self.dist_ops = DistOps(
                     all_gather=torch.ops.auto_deploy.trtllm_dist_all_gather.default,
                     all_reduce=torch.ops.auto_deploy.trtllm_dist_all_reduce.default,
-                    reduce_scatter=torch.ops.auto_deploy.trtllm_dist_reduce_scatter.default,
                 )
             else:
                 # Use PyTorch distributed ops in demollm mode
                 self.dist_ops = DistOps(
                     all_gather=torch.ops.auto_deploy.torch_dist_all_gather.default,
                     all_reduce=torch.ops.auto_deploy.torch_dist_all_reduce.default,
-                    reduce_scatter=torch.ops.auto_deploy.torch_dist_reduce_scatter.default,
                 )
 
     def _init_mapping(self):
@@ -1611,9 +1599,7 @@ def _insert_sharded_moe(
         # - No all_reduce needed (all-to-all handles communication)
         # ---------------------------------------------------------------------------
         # args[1] and args[2] unchanged - keep global expert IDs and routing weights
-
-        # Serialize Mapping for all-to-all dispatch/combine
-        mapping_config = MappingSerializer.serialize(config.mapping, config.max_num_tokens_alltoall)
+        pass
     else:
         # ---------------------------------------------------------------------------
         # ALL-REDUCE PARADIGM
@@ -1650,31 +1636,20 @@ def _insert_sharded_moe(
         args[1] = selected_experts_local
         args[2] = final_scales_local
 
-    # Update node with sharded weights + enable_alltoall/mapping_config kwargs
-    # Truncate args to required params; optional params use kwargs to avoid conflicts
+    # Serialize Mapping for all-to-all dispatch/combine
+    # (Will be used inside the op to determine enable_alltoall and workspace size)
+    mapping_config = MappingSerializer.serialize(config.mapping, config.max_num_tokens_alltoall)
 
     num_scale_args = len(scale_names) * 3
     params_start_idx = 6 + num_scale_args  # Position after base args and scales
     if len(args) > params_start_idx:
         args = args[:params_start_idx]
 
-    # Build kwargs: start with existing node kwargs
+    # Build kwargs: start with existing node kwargs, add mapping_config
+    # Note: We don't need to explicitly set defaults for is_gated_mlp, act_fn, apply_routing_on_input
+    # since the function signatures already define them
     new_kwargs = dict(node.kwargs) if node.kwargs else {}
-
-    # Set defaults for optional params if not already present
-    if "is_gated_mlp" not in new_kwargs:
-        new_kwargs["is_gated_mlp"] = True
-    if "act_fn" not in new_kwargs:
-        new_kwargs["act_fn"] = int(ActivationType.Silu)
-    if "apply_routing_on_input" not in new_kwargs:
-        new_kwargs["apply_routing_on_input"] = False
-
-    # Set enable_alltoall flag
-    new_kwargs["enable_alltoall"] = enable_alltoall
-
-    # Only set mapping_config when enable_alltoall=True (it's only needed for all-to-all path)
-    if enable_alltoall:
-        new_kwargs["mapping_config"] = mapping_config
+    new_kwargs["mapping_config"] = mapping_config
 
     node.args = tuple(args)
     node.kwargs = new_kwargs
@@ -1691,58 +1666,6 @@ def _insert_sharded_moe(
         if config.enable_attention_dp:
             # TODO: The Attention-DP + MoE TP-only sharding is not supported yet.
             raise NotImplementedError("Attention-DP + MoE TP-only sharding is not supported yet.")
-
-            # # TP-only with attention-DP (dp_tp_only=True):
-            # # Tokens are DP-distributed, but experts are NOT EP-sharded (ep_size=1).
-            # # We need to:
-            # # 1. allgather tokens from all ranks BEFORE MoE (so each rank sees all tokens)
-            # # 2. reducescatter AFTER MoE (reduce TP partials AND scatter back to original ranks)
-            # #
-            # # This replaces all-to-all dispatch/combine with static allgather/reducescatter.
-            # # Benefits: perfect load balance, static NCCL patterns, no dynamic buffers.
-
-            # # Get the input node (hidden states)
-            # input_node = args[0]
-            # selected_experts_node = args[1]
-            # routing_weights_node = args[2]
-
-            # # Insert allgather for all token-dimension tensors BEFORE the MoE node
-            # # TODO: Consider fusing these three allgathers into one batched collective
-            # with gm.graph.inserting_before(node):
-            #     # Allgather hidden states
-            #     allgather_input = gm.graph.call_function(
-            #         config.dist_ops.all_gather,
-            #         args=(input_node,),
-            #         kwargs={"dim": 0},  # Gather along token dimension
-            #     )
-            #     # Allgather selected_experts
-            #     allgather_experts = gm.graph.call_function(
-            #         config.dist_ops.all_gather,
-            #         args=(selected_experts_node,),
-            #         kwargs={"dim": 0},  # Gather along token dimension
-            #     )
-            #     # Allgather routing_weights
-            #     allgather_weights = gm.graph.call_function(
-            #         config.dist_ops.all_gather,
-            #         args=(routing_weights_node,),
-            #         kwargs={"dim": 0},  # Gather along token dimension
-            #     )
-
-            # # Update MoE node to use allgathered inputs
-            # args[0] = allgather_input
-            # args[1] = allgather_experts
-            # args[2] = allgather_weights
-            # node.args = tuple(args)
-
-            # # Insert reducescatter AFTER the MoE node
-            # with gm.graph.inserting_after(node):
-            #     reducescatter_node = gm.graph.call_function(
-            #         config.dist_ops.reduce_scatter,
-            #         args=(node,),
-            #         kwargs={"dim": 0},  # Scatter along token dimension
-            #     )
-            #     node.replace_all_uses_with(reducescatter_node)
-            #     reducescatter_node.replace_input_with(reducescatter_node, node)
         else:
             # Standard TP with all_reduce:
             # No attention-DP, so tokens are NOT distributed across ranks.

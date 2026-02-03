@@ -60,8 +60,6 @@ def _run_ep_shard_job(
             },
         },
     )(None, gm)
-    all_nodes = list(gm_transformed.graph.nodes)
-    print(f"all_nodes:\n{[(n, n.target) for n in all_nodes]}\n")
     if enable_attention_dp:
         # attention-dp + MoE EP-only all-to-all does not insert explicit
         # communication nodes. Instead, trtllm_moe uses MoEAlltoAll internally.
@@ -170,7 +168,7 @@ def test_ep_shard(device_count: int, num_experts: int, enable_attention_dp: bool
 
 
 # Note: EP pattern detection is invariant to enable_attention_dp:
-# it is only relevant in the executor to insert the right ops.
+# it is only relevant inside the executor while inserting the right ops.
 @pytest.mark.parametrize("world_size", [1, 8])
 @pytest.mark.parametrize("num_experts", [3, 8])
 def test_sharding_pattern_detection(world_size: int, num_experts: int):

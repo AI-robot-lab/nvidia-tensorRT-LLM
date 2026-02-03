@@ -17,10 +17,10 @@
 
 This module provides:
 1. MappingSerializer - Serialize/deserialize Mapping for @torch.library.custom_op
-2. from_config() - Initialize Mapping from LlmArgs configuration
+2. Utility functions - from_config, print_grid, print_rank
 """
 
-from typing import List, Optional
+import json
 
 from tensorrt_llm.mapping import Mapping
 
@@ -28,7 +28,7 @@ from .logger import ad_logger
 
 
 class MappingSerializer:
-    """Serializer for Mapping objects to/from list[int] for custom ops.
+    """Serializer for Mapping objects to/from JSON string for custom ops.
 
     **Why this class exists:**
 
@@ -38,100 +38,50 @@ class MappingSerializer:
     (List[Tensor], List[int], Optional[...]).
 
     The natural approach would be to use Mapping.to_dict() and pass a Dict[str, int],
-    but this is not possible. Therefore, we serialize the Mapping into a flat list of
-    integers (List[int]), which IS supported by @torch.library.custom_op.
+    but this is not possible. Instead, we serialize the Mapping to a JSON string,
+    which IS supported by @torch.library.custom_op.
 
     **Design:**
 
-    This class encapsulates the serialization format as an implementation detail.
-    The internal indices (_WORLD_SIZE, _TP_SIZE, etc.) are private and users only
-    interact with the public serialize() and deserialize() methods.
+    This class uses Mapping.to_dict() and Mapping.from_dict() for serialization,
+    with JSON as the wire format. This provides automatic forward compatibility
+    when new fields are added to Mapping.
 
     **Usage:**
 
         # In graph transformation (sharding.py)
         config = MappingSerializer.serialize(mapping, max_num_tokens=8192)
-        # Pass config as List[int] to custom op
+        # Pass config as str to custom op
 
         # In custom op implementation (trtllm_moe.py)
         mapping = MappingSerializer.deserialize(config)
+        max_num_tokens = MappingSerializer.get_max_num_tokens(config)
         # Now have full Mapping object with all fields
-
-    **Compatibility:**
-
-    The serialization format can be extended by adding new indices at the end
-    without breaking existing code (forward compatibility).
 
     See Also:
         - PyTorch custom ops docs: https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html
-        - GitHub issue requesting Dict support: https://github.com/pytorch/pytorch/issues/143466
     """
 
-    # Internal indices for the serialized list (implementation details - do not use directly)
-    _WORLD_SIZE = 0
-    _RANK = 1
-    _GPUS_PER_NODE = 2
-    _CP_SIZE = 3
-    _TP_SIZE = 4
-    _PP_SIZE = 5
-    _MOE_TP_SIZE = 6
-    _MOE_TP_RANK = 7
-    _MOE_CLUSTER_SIZE = 8
-    _MOE_CLUSTER_RANK = 9
-    _MOE_EP_SIZE = 10
-    _MOE_EP_RANK = 11
-    _ATTN_TP_SIZE = 12
-    _ATTN_CP_SIZE = 13
-    _CP_CONFIG = 14  # Note: cp_config can be None, we'll use 0 for None
-    _ENABLE_ATTENTION_DP = 15  # bool -> int (0/1)
-    _ENABLE_LM_HEAD_TP_IN_ADP = 16  # bool -> int (0/1)
-    _MAX_NUM_TOKENS = 17  # Custom field for MoE workspace allocation
-    _LENGTH = 18
+    # Key for max_num_tokens in the JSON (not part of Mapping, but needed for MoE)
+    _MAX_NUM_TOKENS_KEY = "_max_num_tokens"
 
     @classmethod
-    def serialize(cls, mapping: Mapping, max_num_tokens: int = 0) -> List[int]:
-        """Serialize Mapping to list[int] for custom ops.
+    def serialize(cls, mapping: Mapping, max_num_tokens: int = 0) -> str:
+        """Serialize Mapping to JSON string for custom ops.
 
         Args:
             mapping: The Mapping object to serialize (contains all distributed config)
             max_num_tokens: Maximum number of tokens for workspace allocation (MoE-specific)
 
         Returns:
-            List of integers encoding all fields from Mapping, compatible with
-            @torch.library.custom_op parameter requirements
+            JSON string encoding all fields from Mapping + max_num_tokens
         """
-        config = [0] * cls._LENGTH
-        config[cls._WORLD_SIZE] = mapping.world_size
-        config[cls._RANK] = mapping.rank
-        config[cls._GPUS_PER_NODE] = mapping.gpus_per_node
-        config[cls._CP_SIZE] = mapping.cp_size
-        config[cls._TP_SIZE] = mapping.tp_size
-        config[cls._PP_SIZE] = mapping.pp_size
-        config[cls._MOE_TP_SIZE] = mapping.moe_tp_size
-        config[cls._MOE_TP_RANK] = mapping.moe_tp_rank
-        config[cls._MOE_CLUSTER_SIZE] = mapping.moe_cluster_size
-        config[cls._MOE_CLUSTER_RANK] = mapping.moe_cluster_rank
-        config[cls._MOE_EP_SIZE] = mapping.moe_ep_size
-        config[cls._MOE_EP_RANK] = mapping.moe_ep_rank
-        config[cls._ATTN_TP_SIZE] = mapping.attn_tp_size
-        config[cls._ATTN_CP_SIZE] = mapping.attn_cp_size
-        # cp_config is Optional and can be None, empty dict, or int - encode all as 0 if not a valid int
-        if mapping.cp_config is None or (
-            isinstance(mapping.cp_config, dict) and not mapping.cp_config
-        ):
-            config[cls._CP_CONFIG] = 0
-        elif isinstance(mapping.cp_config, int):
-            config[cls._CP_CONFIG] = mapping.cp_config
-        else:
-            # Non-empty dict or other type - encode as 0 (not supported in serialization)
-            config[cls._CP_CONFIG] = 0
-        config[cls._ENABLE_ATTENTION_DP] = int(mapping.enable_attention_dp)
-        config[cls._ENABLE_LM_HEAD_TP_IN_ADP] = int(mapping.enable_lm_head_tp_in_adp)
-        config[cls._MAX_NUM_TOKENS] = max_num_tokens
-        return config
+        data = mapping.to_dict()
+        data[cls._MAX_NUM_TOKENS_KEY] = max_num_tokens
+        return json.dumps(data)
 
     @classmethod
-    def get_max_num_tokens(cls, config: Optional[List[int]] = None) -> int:
+    def get_max_num_tokens(cls, config: str) -> int:
         """Extract max_num_tokens from serialized config.
 
         This is a separate method because max_num_tokens is not part of the
@@ -141,56 +91,25 @@ class MappingSerializer:
             config: Serialized mapping configuration from serialize()
 
         Returns:
-            max_num_tokens value, or 0 if config is None or too short
+            max_num_tokens value
         """
-        if config is None or len(config) <= cls._MAX_NUM_TOKENS:
-            return 0
-        return config[cls._MAX_NUM_TOKENS]
+        data = json.loads(config)
+        return data.get(cls._MAX_NUM_TOKENS_KEY, 0)
 
     @classmethod
-    def deserialize(cls, config: Optional[List[int]] = None) -> Mapping:
-        """Reconstruct Mapping from serialized list[int].
+    def deserialize(cls, config: str) -> Mapping:
+        """Reconstruct Mapping from serialized JSON string.
 
         Args:
-            config: Serialized mapping configuration from serialize().
-                    If None, returns a Mapping with all default values.
+            config: Serialized mapping configuration from serialize()
 
         Returns:
-            Mapping object with all fields restored from the serialized config,
-            or a default Mapping if config is None.
+            Mapping object with all fields restored from the serialized config
         """
-        # If config is None, return a default Mapping
-        if config is None:
-            return Mapping()
-
-        def _get(idx: int, default: int = 1) -> int:
-            """Safely extract value from config with default fallback."""
-            return config[idx] if len(config) > idx else default
-
-        def _get_bool(idx: int, default: bool = False) -> bool:
-            """Extract boolean value (stored as 0/1)."""
-            return bool(_get(idx, int(default)))
-
-        # cp_config: 0 means None, otherwise use the value
-        cp_config_val = _get(cls._CP_CONFIG, 0)
-        cp_config = None if cp_config_val == 0 else cp_config_val
-
-        return Mapping(
-            world_size=_get(cls._WORLD_SIZE, 1),
-            rank=_get(cls._RANK, 0),
-            gpus_per_node=_get(cls._GPUS_PER_NODE, 8),
-            cp_size=_get(cls._CP_SIZE, 1),
-            tp_size=_get(cls._TP_SIZE, 1),
-            pp_size=_get(cls._PP_SIZE, 1),
-            moe_tp_size=_get(cls._MOE_TP_SIZE, 1),
-            moe_cluster_size=_get(cls._MOE_CLUSTER_SIZE, 1),
-            moe_ep_size=_get(cls._MOE_EP_SIZE, 1),
-            attn_tp_size=_get(cls._ATTN_TP_SIZE, 1),
-            attn_cp_size=_get(cls._ATTN_CP_SIZE, 1),
-            cp_config=cp_config,
-            enable_attention_dp=_get_bool(cls._ENABLE_ATTENTION_DP, False),
-            enable_lm_head_tp_in_adp=_get_bool(cls._ENABLE_LM_HEAD_TP_IN_ADP, False),
-        )
+        data = json.loads(config)
+        # Remove our custom field before passing to Mapping.from_dict()
+        data.pop(cls._MAX_NUM_TOKENS_KEY, None)
+        return Mapping.from_dict(data)
 
     @classmethod
     def from_config(cls, ad_config, world_size: int, rank: int) -> Mapping:

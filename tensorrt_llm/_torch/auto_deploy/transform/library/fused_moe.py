@@ -147,7 +147,6 @@ def _process_moe_node(
         w2_list,
         w3_list,
         apply_routing_on_input,
-        enable_alltoall,
         mapping_config,
     ) = extract_op_args(
         node,
@@ -158,7 +157,6 @@ def _process_moe_node(
         "w2_weight",
         "w3_weight",
         "apply_routing_on_input",
-        "enable_alltoall",
         "mapping_config",
     )
 
@@ -222,12 +220,9 @@ def _process_moe_node(
         fused_kwargs = {
             "is_gated_mlp": is_gated_mlp,
             "act_fn": act_fn,
+            "mapping_config": mapping_config,
             "apply_routing_on_input": apply_routing_on_input,
-            "enable_alltoall": enable_alltoall,
         }
-        # Only include mapping_config if enable_alltoall is True
-        if enable_alltoall:
-            fused_kwargs["mapping_config"] = mapping_config
 
         new_node = graph.call_function(
             replacement_op,
