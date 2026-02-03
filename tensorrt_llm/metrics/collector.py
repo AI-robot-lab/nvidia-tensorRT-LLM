@@ -1,17 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Utilities for Prometheus Metrics Collection."""
 
 import time
-from typing import Dict, Optional, Union
+from typing import Dict, Union
 
 from .enums import MetricNames
 
 
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.10.0rc1/vllm/engine/metrics.py#L30
 class MetricsCollector:
+    """
+    Collects and logs metrics from TensorRT-LLM engine stats and request performance metrics to Prometheus.
+
+    Used by OpenAIServer in tensorrt_llm/serve/openai_server.py.
+
+    Args:
+        labels: A key-value dictionary of labels to add as metadata to all created Prometheus metrics. Useful for
+        distinguishing between multiple series of the same metric name. Example:
+        {"model_name": "nemotron-nano-3", "engine_type": "trtllm"}
+
+    Created Prometheus metrics:
+        trtllm_request_success_total
+        trtllm_e2e_request_latency_seconds
+        trtllm_time_to_first_token_seconds
+        trtllm_time_per_output_token_seconds
+        trtllm_request_queue_time_seconds
+        trtllm_kv_cache_hit_rate
+        trtllm_kv_cache_utilization
+    """
     labelname_finish_reason = "finished_reason"
 
     def __init__(self, labels: Dict[str, str]) -> None:
-        from prometheus_client import Counter, Histogram
+        from prometheus_client import Counter, Gauge, Histogram
         self.last_log_time = time.time()
         self.labels = labels
         self.metric_prefix = "trtllm_"
@@ -67,6 +100,15 @@ class MetricsCollector:
             ],
             labelnames=self.labels.keys())
 
+        self.kv_cache_hit_rate = Gauge(name=self.metric_prefix +
+                                       "kv_cache_hit_rate",
+                                       documentation="KV cache hit rate",
+                                       labelnames=self.labels.keys())
+        self.kv_cache_utilization = Gauge(name=self.metric_prefix +
+                                          "kv_cache_utilization",
+                                          documentation="KV cache utilization",
+                                          labelnames=self.labels.keys())
+
     def _label_merge(self, labels: Dict[str, str]) -> Dict[str, str]:
         if labels is None or len(labels) == 0:
             return self.labels
@@ -81,26 +123,62 @@ class MetricsCollector:
         # Convenience function for logging to histogram.
         histogram.labels(**self.labels).observe(data)
 
-    def log_request_success(self, data: Union[int, float],
-                            labels: Dict[str, str]) -> None:
-        self._log_counter(self.counter_request_success, labels, data)
-        self.last_log_time = time.time()
+    def _log_gauge(self, gauge, data: Union[int, float]) -> None:
+        # Convenience function for logging to gauge.
+        gauge.labels(**self.labels).set(data)
 
-    def log_histogram(self, data: Optional[dict[str, float]]) -> None:
-        if e2e := data.get(MetricNames.E2E, 0):
-            self._log_histogram(self.histogram_e2e_time_request, e2e)
-        if ttft := data.get(MetricNames.TTFT, 0):
-            self._log_histogram(self.histogram_time_to_first_token, ttft)
-        if tpot := data.get(MetricNames.TPOT, 0):
-            self._log_histogram(self.histogram_time_per_output_token, tpot)
-        if request_queue_time := data.get(MetricNames.REQUEST_QUEUE_TIME, 0):
-            self._log_histogram(self.histogram_queue_time_request,
-                                request_queue_time)
-        self.last_log_time = time.time()
+    def log_request_metrics_dict(self, metrics_dict: dict[str, float]) -> None:
+        """
+        Log per-request metrics from TRTLLM engine responses.
 
-    def log_metrics_dict(self, metrics_dict: dict[str, float]) -> None:
+        This method updates Prometheus histograms and counters including histogram_e2e_time_request,
+        histogram_time_to_first_token, histogram_time_per_output_token, histogram_queue_time_request,
+        and counter_request_success with request performance data.
+
+        Args:
+            metrics_dict: A dictionary containing request metrics with the following expected keys:
+                - MetricsCollector.labelname_finish_reason (str): Finish reason string indicating
+                  request completion status.
+                - MetricNames.E2E (float): End-to-end request latency in seconds.
+                - MetricNames.TTFT (float): Time to first token in seconds.
+                - MetricNames.TPOT (float): Time per output token in seconds.
+                - MetricNames.REQUEST_QUEUE_TIME (float): Request queue time in seconds.
+
+        Returns:
+            None: Metrics are logged to Prometheus; nothing is returned.
+
+        Note:
+            Metrics are only recorded when MetricsCollector.labelname_finish_reason is present
+            in the metrics_dict, indicating the request has finished.
+        """
         if finish_reason := metrics_dict.get(
                 MetricsCollector.labelname_finish_reason):
-            self.log_request_success(
-                1, {MetricsCollector.labelname_finish_reason: finish_reason})
-            self.log_histogram(metrics_dict)
+            # If the request finishes, log per-request metrics
+            self._log_counter(
+                self.counter_request_success,
+                {MetricsCollector.labelname_finish_reason: finish_reason}, 1)
+            if e2e := metrics_dict.get(MetricNames.E2E, 0):
+                self._log_histogram(self.histogram_e2e_time_request, e2e)
+            if ttft := metrics_dict.get(MetricNames.TTFT, 0):
+                self._log_histogram(self.histogram_time_to_first_token, ttft)
+            if tpot := metrics_dict.get(MetricNames.TPOT, 0):
+                self._log_histogram(self.histogram_time_per_output_token, tpot)
+            if request_queue_time := metrics_dict.get(
+                    MetricNames.REQUEST_QUEUE_TIME, 0):
+                self._log_histogram(self.histogram_queue_time_request,
+                                    request_queue_time)
+            self.last_log_time = time.time()
+
+    def log_iteration_stats(self, iteration_stats: dict) -> None:
+        """
+        Log iteration stats from TRTLLM engine.
+        """
+        if kv_stats := iteration_stats.get("kvCacheStats"):
+            cache_hit_rate = kv_stats.get("cacheHitRate")
+            if cache_hit_rate is not None:
+                self._log_gauge(self.kv_cache_hit_rate, cache_hit_rate)
+            if "usedNumBlocks" in kv_stats and "maxNumBlocks" in kv_stats:
+                max_num_blocks = kv_stats["maxNumBlocks"]
+                if max_num_blocks:
+                    utilization = kv_stats["usedNumBlocks"] / max_num_blocks
+                    self._log_gauge(self.kv_cache_utilization, utilization)

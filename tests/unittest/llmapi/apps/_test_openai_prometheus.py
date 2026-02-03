@@ -24,7 +24,10 @@ def temp_extra_llm_api_options_file(request):
     temp_dir = tempfile.gettempdir()
     temp_file_path = os.path.join(temp_dir, "extra_llm_api_options.yaml")
     try:
-        extra_llm_api_options_dict = {"return_perf_metrics": True}
+        extra_llm_api_options_dict = {
+            "return_perf_metrics": True,
+            "enable_iter_perf_stats": True
+        }
 
         with open(temp_file_path, 'w') as f:
             yaml.dump(extra_llm_api_options_dict, f)
@@ -51,12 +54,15 @@ def test_metrics_endpoint(server: RemoteOpenAIServer):
     metric_prefix = "trtllm_"
 
     client = server.get_client()
-    client.completions.create(
-        model="Server",
-        prompt="Hello, my name is",
-        max_tokens=25,
-        stream=False,
-    )
+    # Need to send at least 2 requests to get iteration stats computed
+    # so kv_cache Prometheus metrics are available.
+    for _ in range(2):
+        client.completions.create(
+            model="Server",
+            prompt="Hello, my name is",
+            max_tokens=25,
+            stream=False,
+        )
 
     response = urlopen(f'{server.url_root}/prometheus/metrics')
     assert response.status is 200
@@ -66,3 +72,5 @@ def test_metrics_endpoint(server: RemoteOpenAIServer):
     assert metric_prefix + "e2e_request_latency_seconds" in data
     assert metric_prefix + "time_to_first_token_seconds" in data
     assert metric_prefix + "request_queue_time_seconds" in data
+    assert metric_prefix + "kv_cache_hit_rate" in data
+    assert metric_prefix + "kv_cache_utilization" in data

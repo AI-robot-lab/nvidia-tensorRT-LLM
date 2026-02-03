@@ -469,7 +469,11 @@ class OpenAIServer:
         if not res.finished:
             return
         if self.metrics_collector:
-            self.metrics_collector.log_metrics_dict(res.metrics_dict)
+            self.metrics_collector.log_request_metrics_dict(res.metrics_dict)
+            if self.llm.args.enable_iter_perf_stats:
+                async for llm_stat in self.llm.get_stats_async(timeout=2.0):
+                    self.metrics_collector.log_iteration_stats(llm_stat)
+
         if self.llm.args.return_perf_metrics:
             output = res.outputs[0]
             item = {
