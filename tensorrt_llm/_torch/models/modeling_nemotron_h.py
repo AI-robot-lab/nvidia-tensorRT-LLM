@@ -14,9 +14,12 @@
 # limitations under the License.
 
 import re
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import BaseLlmArgs
 from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 
