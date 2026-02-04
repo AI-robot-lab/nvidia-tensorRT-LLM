@@ -131,25 +131,31 @@ class MetricsCollector:
         """
         Log per-request metrics from TRTLLM engine responses.
 
-        This method updates Prometheus histograms and counters including histogram_e2e_time_request,
-        histogram_time_to_first_token, histogram_time_per_output_token, histogram_queue_time_request,
-        and counter_request_success with request performance data.
+        This method updates Prometheus metrics including:
+        - counter_request_success
+        - histogram_e2e_time_request
+        - histogram_time_to_first_token
+        - histogram_time_per_output_token
+        - histogram_queue_time_request
 
         Args:
             metrics_dict: A dictionary containing request metrics with the following expected keys:
-                - MetricsCollector.labelname_finish_reason (str): Finish reason string indicating
+                - `MetricsCollector.labelname_finish_reason` (str): Finish reason string indicating
                   request completion status.
-                - MetricNames.E2E (float): End-to-end request latency in seconds.
-                - MetricNames.TTFT (float): Time to first token in seconds.
-                - MetricNames.TPOT (float): Time per output token in seconds.
-                - MetricNames.REQUEST_QUEUE_TIME (float): Request queue time in seconds.
+                - `MetricNames.E2E` (float): End-to-end request latency in seconds.
+                - `MetricNames.TTFT` (float): Time to first token in seconds.
+                - `MetricNames.TPOT` (float): Time per output token in seconds.
+                - `MetricNames.REQUEST_QUEUE_TIME` (float): Request queue time in seconds.
 
         Returns:
             None: Metrics are logged to Prometheus; nothing is returned.
 
         Note:
-            Metrics are only recorded when MetricsCollector.labelname_finish_reason is present
+            - Needs to include `return_perf_metrics: true` in LLM args to populate the metrics_dict field
+            from the engine responses.
+            - Metrics are only recorded when MetricsCollector.labelname_finish_reason is present
             in the metrics_dict, indicating the request has finished.
+
         """
         if finish_reason := metrics_dict.get(
                 MetricsCollector.labelname_finish_reason):
@@ -171,7 +177,29 @@ class MetricsCollector:
 
     def log_iteration_stats(self, iteration_stats: dict) -> None:
         """
-        Log iteration stats from TRTLLM engine.
+        Log iteration-level statistics from TRTLLM engine.
+
+        This method updates Prometheus metrics including:
+        - kv_cache_hit_rate
+        - kv_cache_utilization
+
+        Args:
+            iteration_stats: A dictionary containing iteration-level statistics with the following
+                expected structure:
+                - "kvCacheStats" (dict): KV cache statistics containing:
+                    - "cacheHitRate" (float): Cache hit rate (0.0 to 1.0). If present (including zero),
+                      the kv_cache_hit_rate gauge is updated.
+                    - "usedNumBlocks" (int): Number of KV cache blocks currently in use.
+                    - "maxNumBlocks" (int): Maximum number of KV cache blocks available. Should always be
+                      non-zero.
+
+        Returns:
+            None: Metrics are logged to Prometheus; nothing is returned.
+
+        Note:
+            - Needs to include `enable_iter_perf_stats: true` in LLM args to collect iteration-level stats.
+            - KV cache utilization is only calculated and logged when both "usedNumBlocks" and
+              "maxNumBlocks" are present in kvCacheStats and "maxNumBlocks" is non-zero.
         """
         if kv_stats := iteration_stats.get("kvCacheStats"):
             cache_hit_rate = kv_stats.get("cacheHitRate")

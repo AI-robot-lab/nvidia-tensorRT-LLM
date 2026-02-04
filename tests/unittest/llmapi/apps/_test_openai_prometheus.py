@@ -1,6 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 import logging
 import os
 import tempfile
+import time
 from urllib.request import urlopen
 
 import pytest
@@ -64,13 +79,43 @@ def test_metrics_endpoint(server: RemoteOpenAIServer):
             stream=False,
         )
 
-    response = urlopen(f'{server.url_root}/prometheus/metrics')
-    assert response.status is 200
+    # Wait for background iteration stats collector task to process and log metrics
+    # The _iteration_stats_collector_loop runs asynchronously, so we poll until
+    # the iteration stats metrics (kv_cache_hit_rate, kv_cache_utilization) appear
+    max_wait_time = 10.0  # seconds
+    poll_interval = 0.5  # seconds
+    start_time = time.time()
 
+    iteration_stats_metrics_found = False
+    while time.time() - start_time < max_wait_time:
+        response = urlopen(f'{server.url_root}/prometheus/metrics')
+        assert response.status == 200
+
+        data = response.read().decode("utf-8")
+
+        # Check if iteration stats metrics are present
+        if (metric_prefix + "kv_cache_hit_rate" in data
+                and metric_prefix + "kv_cache_utilization" in data):
+            iteration_stats_metrics_found = True
+            break
+
+        logger.info(
+            f"Iteration stats not yet available, waiting {poll_interval}s...")
+        time.sleep(poll_interval)
+
+    # Final check: fetch metrics one more time for assertions
+    response = urlopen(f'{server.url_root}/prometheus/metrics')
+    assert response.status == 200
     data = response.read().decode("utf-8")
+
+    # Assert request-level metrics (these should be available immediately)
     assert metric_prefix + "request_success_total" in data
     assert metric_prefix + "e2e_request_latency_seconds" in data
     assert metric_prefix + "time_to_first_token_seconds" in data
     assert metric_prefix + "request_queue_time_seconds" in data
+
+    # Assert iteration stats metrics (collected by background task)
+    assert iteration_stats_metrics_found, \
+        f"Iteration stats metrics not found after waiting {max_wait_time}s"
     assert metric_prefix + "kv_cache_hit_rate" in data
     assert metric_prefix + "kv_cache_utilization" in data

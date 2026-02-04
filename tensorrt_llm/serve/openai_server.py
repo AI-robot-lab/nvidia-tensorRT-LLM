@@ -133,6 +133,8 @@ class OpenAIServer:
         self.metrics_collector = None
         self.perf_metrics = None
         self.perf_metrics_lock = None
+        self._iteration_stats_collector_task = None
+        self._iteration_stats_wakeup_event = asyncio.Event()
         # The steady clock offset (in seconds) between this server and the disagg server
         self.disagg_server_steady_clock_offset = 0
         if self.llm.args.return_perf_metrics:
@@ -184,8 +186,22 @@ class OpenAIServer:
                 self.disagg_cluster_worker= DisaggClusterWorker(self.server_role, self.host, self.port, self.disagg_cluster_config, self.disagg_cluster_storage)
                 await self.disagg_cluster_worker.register_worker()
 
+            # Start background iteration stats collector if metrics are enabled
+            if self.metrics_collector and self.llm.args.enable_iter_perf_stats:
+                self._iteration_stats_collector_task = asyncio.create_task(self._iteration_stats_collector_loop())
+                logger.info("Started background iteration stats collector task")
+
             # terminate rank0 worker
             yield
+
+            # Stop background iteration stats collector
+            if self._iteration_stats_collector_task is not None:
+                self._iteration_stats_collector_task.cancel()
+                try:
+                    await self._iteration_stats_collector_task
+                except asyncio.CancelledError:
+                    pass
+                logger.info("Stopped background iteration stats collector task")
 
             if self.metadata_server is not None:
                 self.metadata_server.remove(f"trtllm/{self.llm.llm_id}")
@@ -470,9 +486,10 @@ class OpenAIServer:
             return
         if self.metrics_collector:
             self.metrics_collector.log_request_metrics_dict(res.metrics_dict)
+            # Note: Iteration stats are collected by the background _iteration_stats_collector_loop task
+            # Wake up the stats collector to drain iteration stats
             if self.llm.args.enable_iter_perf_stats:
-                async for llm_stat in self.llm.get_stats_async(timeout=2.0):
-                    self.metrics_collector.log_iteration_stats(llm_stat)
+                self._iteration_stats_wakeup_event.set()
 
         if self.llm.args.return_perf_metrics:
             output = res.outputs[0]
@@ -488,6 +505,41 @@ class OpenAIServer:
             if self.perf_metrics is not None:
                 async with self.perf_metrics_lock:
                     self.perf_metrics.append(item)
+
+    async def _iteration_stats_collector_loop(self):
+        """
+        Background task that continuously collects iteration statistics from the LLM engine.
+
+        This task runs in the background for the lifetime of the server and drains iteration
+        stats from the engine's stats queue, logging them to Prometheus. This approach avoids
+        blocking request completion while collecting stats.
+
+        The task sleeps when idle and is woken up via _iteration_stats_wakeup_event when
+        requests complete, ensuring efficient resource usage.
+
+        The loop will continue until the task is cancelled during server shutdown.
+        """
+        try:
+            logger.info("Iteration stats collector loop started")
+            while True:
+                # Wait for signal that requests have completed and stats may be available
+                await self._iteration_stats_wakeup_event.wait()
+
+                # Clear the event for next wakeup
+                self._iteration_stats_wakeup_event.clear()
+
+                # Drain all available iteration stats from the queue
+                try:
+                    async for llm_stat in self.llm.get_stats_async(timeout=0.5):
+                        self.metrics_collector.log_iteration_stats(llm_stat)
+                except Exception as e:
+                    # Log errors but continue collecting stats
+                    logger.error(f"Error collecting iteration stats: {e}", exc_info=True)
+                    # Brief sleep to avoid tight loop on persistent errors
+                    await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            logger.info("Iteration stats collector loop cancelled")
+            raise
 
     async def openai_chat(self, request: ChatCompletionRequest, raw_request: Request) -> Response:
 
