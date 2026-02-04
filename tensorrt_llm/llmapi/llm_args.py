@@ -2280,20 +2280,6 @@ class BaseLlmArgs(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
-    def set_postprocess_tokenizer_dir(self):
-        """Set postprocess_tokenizer_dir if not explicitly provided.
-
-        This must run before validate_and_init_tokenizer since that validator
-        converts tokenizer from a path to an object.
-        """
-        if self.postprocess_tokenizer_dir is None:
-            if isinstance(self.tokenizer, (str, Path)):
-                self.postprocess_tokenizer_dir = str(self.tokenizer)
-            else:
-                self.postprocess_tokenizer_dir = str(self.model)
-        return self
-
-    @model_validator(mode="after")
     def validate_and_init_tokenizer(self):
         """Initialize tokenizer based on configuration."""
         if self.skip_tokenizer_init:
