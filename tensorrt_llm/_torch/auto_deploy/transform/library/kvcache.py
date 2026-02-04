@@ -28,13 +28,16 @@ from torch.fx import GraphModule, Node
 from ...custom_ops.attention_interface import (
     AttentionDescriptor,
     AttentionRegistry,
+    CacheConfig,
     Constant,
     PrepareMetadataCallable,
 )
+from ...custom_ops.trtllm_attention import enable_pt_cache_backend
 from ...models.factory import ModelFactory
 from ...shim.interface import CachedSequenceInterface
 from ...utils._graph import add_graph_input
 from ...utils.cuda_mem_tracker import get_mem_info
+from ...utils.logger import ad_logger
 from ...utils.node_utils import is_op
 from ..interface import (
     BaseTransform,
@@ -49,12 +52,21 @@ class InsertCachedAttentionConfig(TransformConfig):
     """Configuration for the insert cached attention transform."""
 
     backend: Optional[str] = Field(default=None, description="The attention backend to use.")
+    cache_config: CacheConfig = Field(
+        default_factory=CacheConfig, description="The custom cache configuration to use."
+    )
+    use_pt_cache_backend: bool = Field(
+        default=False,
+        description=(
+            "Use PT's KVCacheManager for efficient metadata preparation (TRT-LLM backend only). "
+            "This provides ~50% faster metadata preparation via C++ code paths and "
+            "pre-allocated tensors for CUDA graph compatibility."
+        ),
+    )
 
 
-@TransformRegistry.register("insert_cached_attention")
-class InsertCachedAttention(BaseTransform):
-    """
-    A transform to insert cached attention into the graph module."""
+class _InsertCachedOperator(BaseTransform):
+    """A generic base transform to insert cached operators into the graph module."""
 
     config: InsertCachedAttentionConfig
 
@@ -172,6 +184,17 @@ class InsertCachedAttention(BaseTransform):
         shared_config: SharedConfig,
     ) -> Tuple[GraphModule, TransformInfo]:
         """Replace uncached source attention node with corresponding cached attn node."""
+        # Enable PT cache backend if configured (must be before attn_descriptor is used)
+        if self.config.use_pt_cache_backend and self.config.backend == "trtllm":
+            enable_pt_cache_backend(True)
+            self._log_info("Enabled PTCacheBackend for TRT-LLM attention (CUDA graph compatible)")
+        elif self.config.backend == "trtllm" and not self.config.use_pt_cache_backend:
+            ad_logger.warning(
+                "[TRT-LLM] Backend without PTCacheBackend may have limited CUDA graph support. "
+                "For optimal performance and full CUDA graph compatibility, "
+                "set use_pt_cache_backend=True in your config."
+            )
+
         attn_descriptor = self.attn_descriptor
 
         # Get all attention nodes and their info objects
@@ -236,15 +259,22 @@ class InsertCachedAttention(BaseTransform):
         return gm, info
 
 
+@TransformRegistry.register("insert_cached_attention")
+class InsertCachedAttention(_InsertCachedOperator):
+    """A transform to insert cached attention into the graph module."""
+
+    def _apply(self, *args, **kwargs):
+        if self.config.backend == "triton":
+            self._log_warning(
+                "'triton' backend only supports GREEDY sampling (top_k=1). "
+                "Please set top_k=1 in the sampling parameters to ensure cohesive output."
+            )
+        return super()._apply(*args, **kwargs)
+
+
 @TransformRegistry.register("insert_cached_mla_attention")
-class InsertCachedMLAAttention(InsertCachedAttention):
-    """
-    A transform to insert cached MLA attention into the graph module.
-
-    This class is identical to InsertCachedAttention and inherits all its behavior.
-    """
-
-    pass
+class InsertCachedMLAAttention(_InsertCachedOperator):
+    """A transform to insert cached MLA attention into the graph module."""
 
 
 @TransformRegistry.register("resize_kv_cache")
@@ -316,7 +346,6 @@ class InitializeCache(BaseTransform):
         # Initialize with estimation mode
         # This allows resize_kv_cache to recreate with correct capacity after measuring memory
         num_caches = cm.initialize_resources()
-        self._log_info(f"Initialized {num_caches} caches for cached attention")
 
         info = TransformInfo(
             skipped=False, num_matches=num_caches, is_clean=True, has_valid_shapes=True
