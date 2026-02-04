@@ -273,7 +273,7 @@ class CachedSequenceInterface:
             self._caches[name] = view
 
         for layer_idx, (name, handler) in enumerate(self._state_resource_order.items()):
-            num_states = len(self._kv_cache_manager.state_indices)
+            num_states = self.info.max_num_state_slots
             # Get the single-layer ssm_states buffer
             # ssm_states shape: [1, num_states, 1, total_bytes_per_slot, 1]
             ssm_buffer = self._kv_cache_manager.get_ssm_states(0)

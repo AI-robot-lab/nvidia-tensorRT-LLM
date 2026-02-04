@@ -32,13 +32,124 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <numeric>
 #include <vector>
 
 // Forward declare TransferSession in the correct global namespace scope
 namespace tensorrt_llm::batch_manager
 {
 class TransferSession;
+size_t computeBufferIdx(size_t processIdx, executor::kv_cache::TargetRanksInfo const& targetInfo);
+
+void sendBuffer(TransferSession& session, int deviceId, size_t processIdx,
+    std::vector<runtime::ITensor::SharedPtr> const& outputBuffers, size_t bufferCoverTargetNum,
+    runtime::ITensor::SharedPtr const& preAllocSendBuffer, runtime::BufferManager const& bufferManager,
+    executor::kv_cache::TargetRanksInfo const& targetInfo);
+
+void sendAllBuffers(TransferSession& session, int deviceId,
+    std::vector<runtime::ITensor::SharedPtr> const& outputBuffers, size_t bufferCoverTargetNum,
+    runtime::ITensor::SharedPtr const& preAllocSendBuffer, runtime::BufferManager const& bufferManager,
+    executor::kv_cache::TargetRanksInfo const& targetInfo, std::vector<size_t> const& pickUpConnections);
+
+namespace cache_formatter_utils
+{
+/**
+ * @brief Check if this rank should send cache data
+ * @tparam CacheStateT Either kv_cache::CacheState or rnn_cache::RnnCacheState
+ */
+template <typename CacheStateT>
+bool needSendCache(CacheStateT const& selfConfig, CacheStateT const& destConfig, runtime::SizeType32 selfIdx)
+{
+    auto targetInfo = executor::kv_cache::targetIRanks(destConfig, selfConfig, selfIdx);
+    if (targetInfo.mDupHeadFactor <= 1)
+    {
+        return true;
+    }
+
+    int selfCpSize = selfConfig.getParallelConfig().mContextParallelism;
+    int selfTpRank = (selfIdx % (selfConfig.getParallelConfig().mTensorParallelism * selfCpSize)) / selfCpSize;
+    int selfTpRankInDpGroup = selfTpRank;
+
+    if (selfConfig.getParallelConfig().mEnableAttentionDP)
+    {
+        int selfTPNumInDPGroup
+            = selfConfig.getParallelConfig().mTensorParallelism / selfConfig.getParallelConfig().mDPsize;
+        selfTpRankInDpGroup = selfTpRank % selfTPNumInDPGroup;
+    }
+
+    int destDPRank = destConfig.getParallelConfig().mEnableAttentionDP ? destConfig.getParallelConfig().mDPrank : 0;
+
+    return (destDPRank % targetInfo.mDupHeadFactor) == (selfTpRankInDpGroup % targetInfo.mDupHeadFactor);
 }
+
+/**
+ * @brief Pick send connections
+ * @tparam CacheStateT Either kv_cache::CacheState or rnn_cache::RnnCacheState
+ */
+template <typename CacheStateT>
+std::vector<size_t> pickSendConnections(size_t numConnections, CacheStateT const& selfConfig, SizeType32 selfIdx,
+    CacheStateT const& destConfig, std::vector<SizeType32> const& counterPartRanks)
+{
+    TLLM_CHECK(numConnections == counterPartRanks.size());
+    auto targetInfo = executor::kv_cache::targetIRanks(destConfig, selfConfig, selfIdx);
+
+    // NO duplicate head filtering - format/sendBuffer handles that
+    std::vector<size_t> indices;
+    for (auto rank : targetInfo.mIRanks)
+    {
+        auto it = std::find(counterPartRanks.begin(), counterPartRanks.end(), rank);
+        TLLM_CHECK_WITH_INFO(it != counterPartRanks.end(), "Required rank %d not found in counterPartRanks", rank);
+        indices.push_back(std::distance(counterPartRanks.begin(), it));
+    }
+    return indices;
+}
+
+/**
+ * @brief Pick receive connections and their corresponding local rank indices.
+ * @tparam CacheStateT Either kv_cache::CacheState or rnn_cache::RnnCacheState
+ * @return Pair of (pickUpConnections, localRankIndices) where pickUpConnections are indices into counterPartRanks
+ *         and localRankIndices are the corresponding indices into targetInfo.mIRanks.
+ */
+template <typename CacheStateT>
+std::pair<std::vector<size_t>, std::vector<size_t>> pickRecvConnections(size_t numConnections,
+    CacheStateT const& selfConfig, SizeType32 selfIdx, CacheStateT const& destConfig,
+    std::vector<SizeType32> const& counterPartRanks)
+{
+    auto targetInfo = executor::kv_cache::targetIRanks(destConfig, selfConfig, selfIdx);
+    if (targetInfo.mIRanks.empty())
+    {
+        return {{}, {}};
+    }
+
+    auto baseIndices = pickSendConnections(numConnections, selfConfig, selfIdx, destConfig, counterPartRanks);
+
+    if (targetInfo.mPeerDupHeadFactor <= 1)
+    {
+        std::vector<size_t> localRankIndices(baseIndices.size());
+        std::iota(localRankIndices.begin(), localRankIndices.end(), 0);
+        return {baseIndices, localRankIndices};
+    }
+
+    int selfDPRank = selfConfig.getParallelConfig().mEnableAttentionDP ? selfConfig.getParallelConfig().mDPrank : 0;
+
+    std::vector<size_t> pickUpConnections;
+    std::vector<size_t> localRankIndices;
+    for (int i = 0; i < targetInfo.mDomainTPSize; i++)
+    {
+        if ((i % targetInfo.mPeerDupHeadFactor) == (selfDPRank % targetInfo.mPeerDupHeadFactor))
+        {
+            for (int j = 0; j < targetInfo.mDomainPPSize; j++)
+            {
+                size_t localIdx = (i * targetInfo.mDomainPPSize) + j;
+                pickUpConnections.push_back(baseIndices.at(localIdx));
+                localRankIndices.push_back(localIdx);
+            }
+        }
+    }
+    return {pickUpConnections, localRankIndices};
+}
+} // namespace cache_formatter_utils
+} // namespace tensorrt_llm::batch_manager
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager
 {
@@ -86,8 +197,11 @@ public:
 
     [[nodiscard]] virtual BaseKVCacheManager* getCacheManager() const noexcept = 0;
 
-    [[nodiscard]] virtual std::vector<size_t> pickRecvConnections(
-        size_t numConnections, CacheState const& selfConfig, SizeType32 selfIdx, CacheState const& destConfig) const
+    /// @brief Pick receive connections and their corresponding local rank indices.
+    /// @return Pair of (pickUpConnections, localRankIndices).
+    [[nodiscard]] virtual std::pair<std::vector<size_t>, std::vector<size_t>> pickRecvConnections(size_t numConnections,
+        CacheState const& selfConfig, SizeType32 selfIdx, CacheState const& destConfig,
+        std::vector<SizeType32> const& counterPartRanks) const
         = 0;
 
     /// @brief Destructor.
@@ -124,9 +238,9 @@ public:
         return mCacheManager;
     }
 
-    static bool needSendCache(CacheState const& selfConfig, CacheState const& destConfig, runtime::SizeType32 selfIdx);
-    std::vector<size_t> pickRecvConnections(size_t numConnections, CacheState const& selfConfig, SizeType32 selfIdx,
-        CacheState const& destConfig) const override;
+    [[nodiscard]] std::pair<std::vector<size_t>, std::vector<size_t>> pickRecvConnections(size_t numConnections,
+        CacheState const& selfConfig, SizeType32 selfIdx, CacheState const& destConfig,
+        std::vector<SizeType32> const& counterPartRanks) const override;
 
 private:
     BaseKVCacheManager* mCacheManager;
