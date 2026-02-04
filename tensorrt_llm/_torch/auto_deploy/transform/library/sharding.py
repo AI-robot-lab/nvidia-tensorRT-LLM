@@ -1615,11 +1615,6 @@ def _insert_sharded_moe(
     node.args = tuple(args)
     node.kwargs = new_kwargs
 
-    ad_logger.info(
-        f"Sharded MoE node {node.name}: enable_alltoall={enable_alltoall}, ep_size={ep_size}, "
-        f"tp_size={tp_size}, enable_attention_dp={config.enable_attention_dp}"
-    )
-
     if not enable_alltoall:
         # =====================================================================================
         # Non-all-to-all paradigm: add collective ops for TP reduction
