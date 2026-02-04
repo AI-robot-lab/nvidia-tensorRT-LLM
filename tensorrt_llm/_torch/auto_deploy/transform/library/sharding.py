@@ -164,10 +164,6 @@ class ShardingTransformConfig(TransformConfig):
 
     dist_backend: DistBackend = Field(default=DistBackend.AUTO)
 
-    def __init__(self, **data):
-        super().__init__(**data)
-        self._init_dist_ops()
-
     def _init_mapping(self):
         """Initialize Mapping from dist_mapping config.
 
