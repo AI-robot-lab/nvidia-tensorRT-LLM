@@ -87,11 +87,9 @@ transforms:
     stage: sharding
     simple_shard_only: false
     sharding_scope: ['tp', 'ep', 'bmm']
-    tp_sharding_source: ['manual', 'factory']
+    tp_sharding_source: ['manual', 'factory', 'heuristics']
     support_partial_config: true
     shard_all_unprocessed: true
-    # example 2D parallel mapping for MoE layer:
-    # dist_mapping: {'tp': 4, 'moe_tp': 2, 'moe_ep': 2}
     enable_attention_dp: false
     allreduce_strategy: 'NCCL'
     dist_backend: auto

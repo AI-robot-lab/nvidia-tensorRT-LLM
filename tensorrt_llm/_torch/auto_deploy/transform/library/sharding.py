@@ -47,7 +47,6 @@ from ...utils.node_utils import (
     get_all_layer_subgraphs,
     get_all_weight_infos,
     get_all_weights_in_subgraph,
-    is_any_attention_op,
     is_any_lin_op,
     is_any_moe_op,
     is_any_ssm_op,
@@ -110,17 +109,14 @@ class DistBackend(Enum):
     TORCH = "torch"
 
 
-class DistOps(BaseModel):
-    """Container for distributed operations (backend-aware).
+class MLPType(Enum):
+    """Enum for MLP type."""
 
-    Holds references to all_gather, all_reduce, and reduce_scatter operations
-    for the selected backend (torch.distributed or TRT-LLM).
-    """
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    all_gather: Any = Field(description="All-gather operation for the selected backend")
-    all_reduce: Any = Field(description="All-reduce operation for the selected backend")
+    GATED_MLP = "gated_mlp"  # explicit three weights: up, down, gate (in this order)
+    MLP = "mlp"  # two weights: up, down
+    FUSED_GATED_MLP = (
+        "fused_gated_mlp"  # fused three weights (two inputs) up_gate, down (in this order)
+    )
 
 
 ########################################################
@@ -162,71 +158,15 @@ class ShardingTransformConfig(TransformConfig):
         description="When True, skip TP sharding as attention data parallelism is enabled.",
     )
 
-    dp_tp_only: bool = Field(
-        default=False,
-        description="When enable_attention_dp=True, use TP-only MoE (allgather+reducescatter) "
-        "instead of EP-only (all-to-all). TP-only has better load balance but higher memory. "
-        "2D MoE parallelism (EP+TP) is NOT supported with attention-DP.",
-    )
-
     dist_mapping: dict[str, int] = Field(default_factory=dict)
 
     mapping: Mapping = Field(default_factory=Mapping)
 
-    dist_backend: DistBackend = Field(
-        default=DistBackend.AUTO,
-        description="Distributed backend to use. Options: AUTO (automatic selection), "
-        "TRTLLM (force TRT-LLM ops), TORCH (force PyTorch distributed ops)",
-    )
-
-    dist_ops: DistOps = Field(
-        default=None,
-        description="Distributed operations for the selected backend (all_gather, all_reduce, reduce_scatter). "
-        "Initialized automatically in _init_dist_ops() based on dist_backend.",
-    )
+    dist_backend: DistBackend = Field(default=DistBackend.AUTO)
 
     def __init__(self, **data):
         super().__init__(**data)
         self._init_dist_ops()
-
-    def _init_dist_ops(self):
-        """Initialize distributed operations based on backend availability.
-
-        This method selects the appropriate distributed ops (all_gather, all_reduce, reduce_scatter)
-        based on the configured backend and runtime availability.
-        """
-        backend = self.dist_backend
-
-        # Handle DistBackend enum or string
-        if hasattr(backend, "value"):
-            backend = backend.value
-
-        if backend == "trtllm":
-            # Force TRT-LLM ops
-            self.dist_ops = DistOps(
-                all_gather=torch.ops.auto_deploy.trtllm_dist_all_gather.default,
-                all_reduce=torch.ops.auto_deploy.trtllm_dist_all_reduce.default,
-            )
-        elif backend == "torch":
-            # Force PyTorch distributed ops
-            self.dist_ops = DistOps(
-                all_gather=torch.ops.auto_deploy.torch_dist_all_gather.default,
-                all_reduce=torch.ops.auto_deploy.torch_dist_all_reduce.default,
-            )
-        else:  # auto
-            # Automatically select based on availability
-            if is_trtllm_op_available():
-                # Use TRT-LLM optimized ops in MPI mode
-                self.dist_ops = DistOps(
-                    all_gather=torch.ops.auto_deploy.trtllm_dist_all_gather.default,
-                    all_reduce=torch.ops.auto_deploy.trtllm_dist_all_reduce.default,
-                )
-            else:
-                # Use PyTorch distributed ops in demollm mode
-                self.dist_ops = DistOps(
-                    all_gather=torch.ops.auto_deploy.torch_dist_all_gather.default,
-                    all_reduce=torch.ops.auto_deploy.torch_dist_all_reduce.default,
-                )
 
     def _init_mapping(self):
         """Initialize Mapping from dist_mapping config.
@@ -319,29 +259,6 @@ class ShardingTransformConfig(TransformConfig):
     def _validate_allreduce_strategy(cls, v):
         """Convert string names like 'AUTO' to AllReduceStrategy enum."""
         return validate_allreduce_strategy(v)
-
-    @field_validator("sharding_scope", mode="before")
-    @classmethod
-    def _validate_sharding_scope(cls, v):
-        """Allow enum tags like 'tp'/'ep' in config files."""
-        if v is None:
-            return v
-        if isinstance(v, (str, int, ShardingScope)):
-            v = [v]
-        if not isinstance(v, list):
-            return v
-        normalized = []
-        for item in v:
-            if isinstance(item, ShardingScope):
-                normalized.append(item)
-                continue
-            if isinstance(item, str):
-                key = item.strip().lower()
-                if key in ShardingScope.__members__:
-                    normalized.append(ShardingScope[key])
-                    continue
-            normalized.append(item)
-        return normalized
 
 
 class ShardingTransformInfo(BaseModel, ABC):
@@ -943,9 +860,6 @@ class Sharding(BaseTransform):
             # Fallback to creating mapping from dist_mapping config if not provided
             config._init_mapping()
 
-        # Initialize distributed operations based on backend availability
-        config._init_dist_ops()
-
         config.validate_config()
 
         # Extract max_num_tokens from sequence info for MoE all-to-all workspace allocation
@@ -963,6 +877,9 @@ class Sharding(BaseTransform):
         # initialize the transform container
         transform_container = ShardingTransformContainer(config=config)
         shared_config.sharding_transform_container = transform_container
+        ad_logger.info(
+            f"Using allreduce strategy: {config.allreduce_strategy.name}, dist backend: {config.dist_backend}"
+        )
 
         if world_size < 2:
             ad_logger.info("Skipping sharding for a single device setup")
@@ -973,6 +890,9 @@ class Sharding(BaseTransform):
         info = TransformInfo(skipped=True, num_matches=0, is_clean=True, has_valid_shapes=True)
         ad_logger.info(MappingSerializer.print_grid(config.mapping))
 
+        ad_logger.info(
+            f"Using allreduce strategy: {config.allreduce_strategy.name}, dist backend: {config.dist_backend}"
+        )
         # =============================
         # ======== EP sharding ========
         # Only heuristics (pattern matcher) is supported. Sharding config for EP is not supported.
@@ -997,10 +917,6 @@ class Sharding(BaseTransform):
                 + " sharding is allowed."
             )
             return gm, info
-
-        ad_logger.info(
-            f"Using allreduce strategy: {config.allreduce_strategy.name}, dist backend: {config.dist_backend}"
-        )
         # for TP sharding, we may have three different sharding sources:
         # manual, factory, and/or heuristics. The stack up, but the order is important:
         # consecutive TP sharding transforms cannot override transforms from previous sources,
@@ -1196,6 +1112,47 @@ def validate_allreduce_strategy(v):
     if isinstance(v, int):
         return AllReduceStrategy(v)
     return v  # Let Pydantic handle other types
+
+
+def _get_dist_ops(backend: str):
+    """Get the appropriate distributed ops based on backend availability.
+
+    Args:
+        backend: The distributed backend to use. Can be 'auto', 'trtllm', or 'torch'.
+                 'auto' will automatically select based on availability.
+
+    Returns tuple of (all_gather_op, all_reduce_op) for the current backend.
+    """
+    # Handle DistBackend enum or string
+    if hasattr(backend, "value"):
+        backend = backend.value
+
+    if backend == "trtllm":
+        # Force TRT-LLM ops
+        return (
+            torch.ops.auto_deploy.trtllm_dist_all_gather.default,
+            torch.ops.auto_deploy.trtllm_dist_all_reduce.default,
+        )
+    elif backend == "torch":
+        # Force PyTorch distributed ops
+        return (
+            torch.ops.auto_deploy.torch_dist_all_gather.default,
+            torch.ops.auto_deploy.torch_dist_all_reduce.default,
+        )
+    else:  # auto
+        # Automatically select based on availability
+        if is_trtllm_op_available():
+            # Use TRT-LLM optimized ops in MPI mode
+            return (
+                torch.ops.auto_deploy.trtllm_dist_all_gather.default,
+                torch.ops.auto_deploy.trtllm_dist_all_reduce.default,
+            )
+        else:
+            # Use PyTorch distributed ops in demollm mode
+            return (
+                torch.ops.auto_deploy.torch_dist_all_gather.default,
+                torch.ops.auto_deploy.torch_dist_all_reduce.default,
+            )
 
 
 def _validate_sharded_shapes(
@@ -1460,9 +1417,10 @@ def _shard_parameter_node(
         return
 
     # figure out the right dist op (backend-aware)
+    all_gather_op, all_reduce_op = _get_dist_ops(config.dist_backend)
     dist_lookup = {
-        0: (config.dist_ops.all_gather, -1),
-        1: (config.dist_ops.all_reduce, allreduce_strategy),
+        0: (all_gather_op, -1),
+        1: (all_reduce_op, allreduce_strategy),
     }
     fn_dist, *dist_args = dist_lookup[dim]
 
@@ -1524,18 +1482,19 @@ def _insert_sharded_moe(
     # All-to-all is used when:
     # 1. Attention uses data parallelism (tokens distributed across ranks)
     # 2. AND we have EP > 1 (experts distributed across ranks)
-    # When dp_tp_only=True, ep_size=1, so enable_alltoall=False (use allgather+reducescatter instead)
     enable_alltoall = config.enable_attention_dp and ep_size > 1
 
     allreduce_strategy = config.allreduce_strategy.name
+    args = list(node.args)
     if allreduce_strategy is None:
         raise ValueError(f"allreduce_strategy must be set for MoE sharding on node {node.name}")
-
-    args = list(node.args)
     scale_names = list(scale_names)
+
+    # -- Handle selected_experts and final_scales sharding --
     selected_experts = args[1]
     final_scales = args[2]
     num_experts = len(args[3])
+
     experts_per_rank = num_experts // ep_size
 
     # =====================================================================================
@@ -1678,7 +1637,7 @@ def _insert_sharded_moe(
             # Just add all_reduce after MoE to sum TP partial results.
             with gm.graph.inserting_after(node):
                 dist_node = gm.graph.call_function(
-                    config.dist_ops.all_reduce,
+                    torch.ops.auto_deploy.torch_dist_all_reduce.default,
                     args=(node, allreduce_strategy),
                 )
                 node.replace_all_uses_with(dist_node)
@@ -1688,6 +1647,9 @@ def _insert_sharded_moe(
     # Cleanup unused expert weights and scales
     # =====================================================================================
     eliminate_dead_code(gm)
+    # Expert weights registered via gm.register_parameter() are top-level attributes.
+    # Unlike submodules, these aren't cleaned up by eliminate_dead_code() or
+    # delete_all_unused_submodules() - must delete manually after removing their get_attr nodes.
     for expert in (
         w_up_list_to_remove + w_down_list_to_remove + w_gate_list_to_remove + scales_to_remove
     ):
@@ -2665,7 +2627,6 @@ def detect_column_row_shard(
         return TransformInfo(skipped=True, num_matches=0, is_clean=True, has_valid_shapes=True)
 
     layer_subgraphs, unprocessed_linear_nodes = get_all_layer_subgraphs(gm)
-    min_local_shape = 1
 
     num_shards = 0
     num_simple_shards = 0
@@ -2673,7 +2634,6 @@ def detect_column_row_shard(
     num_mha_shards = 0
     num_mla_shards = 0
     num_column_row_shards = 0
-
     for layer in layer_subgraphs:
         opening = layer.opening_nodes
         closing = layer.terminating_node
@@ -2704,7 +2664,7 @@ def detect_column_row_shard(
             continue
 
         if layer.layer_type == LayerType.ATTENTION:
-            min_local_shape = layer.min_local_shape
+            head_dim = layer.min_local_shape
             # if the QKV projection is fused, check if num_kv_heads is divisible by world_size
             if len(opening) == 1:
                 qkv_proj_node = opening[0]
@@ -2712,9 +2672,7 @@ def detect_column_row_shard(
                 if len(slice_nodes) > 0:
                     # extract num_kv_heads * head_dim from the second slice node
                     assert len(slice_nodes) == 3, "Expecting exactly 3 slice nodes for fused QKV"
-                    num_kv_heads = (
-                        slice_nodes[1].args[3] - slice_nodes[1].args[2]
-                    ) // min_local_shape
+                    num_kv_heads = (slice_nodes[1].args[3] - slice_nodes[1].args[2]) // head_dim
                     if num_kv_heads % world_size != 0:
                         ad_logger.debug(
                             f"num_kv_heads {num_kv_heads} is not divisible by world_size {world_size}. "
@@ -2741,7 +2699,6 @@ def detect_column_row_shard(
                 split_dim=SplitDimension.ROW,
                 config=config,
                 dist_op="all_reduce",
-                min_local_shape=min_local_shape,
                 layer_type=layer.layer_type,
             )
         ):

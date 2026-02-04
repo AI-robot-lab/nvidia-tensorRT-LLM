@@ -120,10 +120,7 @@ class MappingSerializer:
         a proper Mapping object.
 
         When enable_attention_dp=True, enforces 1D MoE parallelism:
-        - dp_tp_only=False (default): EP-only (moe_ep_size=world_size, moe_tp_size=1)
-        - dp_tp_only=True: TP-only (moe_tp_size=world_size, moe_ep_size=1)
-
-        2D MoE parallelism (EP+TP) is NOT supported with attention-DP.
+        - EP-only (moe_ep_size=world_size, moe_tp_size=1)
 
         Args:
             ad_config: LlmArgs configuration object containing transform configs
@@ -141,26 +138,16 @@ class MappingSerializer:
         sharding_config = ad_config.transforms.get("detect_sharding", {})
         dist_mapping_config = sharding_config.get("dist_mapping", {})
         enable_attention_dp = sharding_config.get("enable_attention_dp", False)
-        dp_tp_only = sharding_config.get("dp_tp_only", False)
 
         # Determine MoE parallelism dimensions
         if enable_attention_dp:
             # EP + TP 2D parallelism is currently NOT supported with attention-DP.
-            # Enforce 1D parallelism to avoid broken 2D case.
-            if dp_tp_only:
-                # TP-only: all experts on all GPUs, use allgather + reducescatter
-                moe_tp_size = world_size
-                moe_ep_size = 1
-                ad_logger.info(
-                    f"Attention-DP with TP-only MoE: moe_tp_size={moe_tp_size}, moe_ep_size={moe_ep_size}"
-                )
-            else:
-                # EP-only: experts sharded across GPUs, use all-to-all dispatch/combine
-                moe_ep_size = world_size
-                moe_tp_size = 1
-                ad_logger.info(
-                    f"Attention-DP with EP-only MoE: moe_ep_size={moe_ep_size}, moe_tp_size={moe_tp_size}"
-                )
+            # EP-only: experts sharded across GPUs, use all-to-all dispatch/combine
+            moe_ep_size = world_size
+            moe_tp_size = 1
+            ad_logger.info(
+                f"Attention-DP with EP-only MoE: moe_ep_size={moe_ep_size}, moe_tp_size={moe_tp_size}"
+            )
         else:
             # No attention-DP: use dist_mapping config or defaults
             moe_tp_size = dist_mapping_config.get("moe_tp", 1)
