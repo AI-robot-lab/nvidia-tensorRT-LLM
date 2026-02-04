@@ -511,8 +511,10 @@ class OpenAIServer:
         Background task that continuously collects iteration statistics from the LLM engine.
 
         This task runs in the background for the lifetime of the server and drains iteration
-        stats from the engine's stats queue, logging them to Prometheus. This approach avoids
-        blocking request completion while collecting stats.
+        stats from the engine's stats queue, logging only the latest stats to Prometheus.
+        Since iteration stats are gauges (point-in-time metrics like KV cache hit rate),
+        only the most recent value is needed. This approach avoids blocking request completion
+        while collecting stats and minimizes redundant metric updates.
 
         The task sleeps when idle and is woken up via _iteration_stats_wakeup_event when
         requests complete, ensuring efficient resource usage.
@@ -528,10 +530,16 @@ class OpenAIServer:
                 # Clear the event for next wakeup
                 self._iteration_stats_wakeup_event.clear()
 
-                # Drain all available iteration stats from the queue
+                # Drain all available iteration stats from the queue, but only log the latest
+                # Since metrics are gauges (point-in-time values), only the most recent stat matters
                 try:
+                    latest_stat = None
                     async for llm_stat in self.llm.get_stats_async(timeout=0.5):
-                        self.metrics_collector.log_iteration_stats(llm_stat)
+                        latest_stat = llm_stat  # Keep only the latest
+
+                    # Log only the most recent iteration stats to Prometheus
+                    if latest_stat is not None:
+                        self.metrics_collector.log_iteration_stats(latest_stat)
                 except Exception as e:
                     # Log errors but continue collecting stats
                     logger.error(f"Error collecting iteration stats: {e}", exc_info=True)
