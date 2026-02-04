@@ -128,6 +128,7 @@ def trtllm_moe_fused_aux(
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
     mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     device = torch.cuda.current_device()
     with torch.cuda.stream(
@@ -143,6 +144,7 @@ def trtllm_moe_fused_aux(
             is_gated_mlp=is_gated_mlp,
             act_fn=act_fn,
             mapping_config=mapping_config,
+            apply_routing_on_input=apply_routing_on_input,
         )
         torch.ops.auto_deploy.record_event(device, cuda_stream_manager.AUX_STREAM_NAME)
     torch.ops.auto_deploy.wait_event(device, cuda_stream_manager.AUX_STREAM_NAME)
@@ -159,6 +161,7 @@ def trtllm_moe_fused_aux_fake(
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
     mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
@@ -214,6 +217,7 @@ def trtllm_quant_fp8_moe_fused_aux(
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
     mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     device = torch.cuda.current_device()
     with torch.cuda.stream(
@@ -233,6 +237,7 @@ def trtllm_quant_fp8_moe_fused_aux(
             is_gated_mlp=is_gated_mlp,
             act_fn=act_fn,
             mapping_config=mapping_config,
+            apply_routing_on_input=apply_routing_on_input,
         )
         torch.ops.auto_deploy.record_event(device, cuda_stream_manager.AUX_STREAM_NAME)
     torch.ops.auto_deploy.wait_event(device, cuda_stream_manager.AUX_STREAM_NAME)
@@ -253,6 +258,7 @@ def trtllm_quant_fp8_moe_fused_aux_fake(
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
     mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
