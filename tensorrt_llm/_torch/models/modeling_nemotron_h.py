@@ -533,10 +533,6 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
 
     @classmethod
     def get_model_defaults(cls, llm_args: 'TorchLlmArgs') -> dict:
-        """Model-specific defaults for NemotronH.
-
-        Disables block reuse due to SSM/hybrid architecture constraints.
-        """
         return {"kv_cache_config": {"enable_block_reuse": False}}
 
 
