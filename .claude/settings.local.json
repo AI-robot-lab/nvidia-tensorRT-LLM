@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator; from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor; print\\(''Import successful''\\)\")",
+      "Bash(nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader)",
+      "Bash(timeout 600 pytest -s tests/integration/defs/accuracy/test_disaggregated_serving.py::TestLlama3_1_8BInstruct::test_eagle3[eagle3_one_model=True-overlap_scheduler=True])",
+      "Bash(pkill -f 'trtllm-serve')",
+      "Bash(pkill -f 'mpi4py')",
+      "Bash(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader)",
+      "Bash(timeout 300 pytest -s tests/integration/defs/accuracy/test_disaggregated_serving.py::TestLlama3_1_8BInstruct::test_eagle3[eagle3_one_model=False-overlap_scheduler=True])",
+      "Bash(pkill -f 'orted')"
+    ]
+  }
+}
