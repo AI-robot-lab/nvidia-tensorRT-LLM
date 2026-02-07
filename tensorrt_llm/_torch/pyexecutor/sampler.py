@@ -15,7 +15,7 @@
 import enum
 import sys
 from abc import ABC, abstractmethod
-from collections import defaultdict, namedtuple
+from collections import defaultdict
 from collections.abc import Iterable
 from concurrent import futures
 from dataclasses import dataclass
@@ -401,7 +401,8 @@ def _request_strategy(request: LlmRequest, *, vocab_size: int) -> Strategy:
     params = _request_get_sampling_params(request)
     sampling_strategy = resolve_sampling_strategy(params, vocab_size=vocab_size)
     if _request_sampling_params_cachable(params):
-        request._py_sampling_strategy = resolve_sampling_strategy(params, vocab_size=vocab_size)
+        # Cache the already-computed strategy (avoid redundant resolve call)
+        request._py_sampling_strategy = sampling_strategy
     return sampling_strategy
 
 
@@ -410,63 +411,109 @@ def _group_requests_by_strategy_key(
     *,
     strategy_to_key: Callable[[Strategy], GenericStrategyKeyType],
     pin_memory: bool = False,
-    vocab_size: int,
+    store: "TorchSampler.Store",
+    seq_slots: torch.Tensor,
 ) -> dict[RequestGroupKey[GenericStrategyKeyType], RequestGroupValue]:
-    # NB: Client code relies on request indices in returned torch.Tensor being ordered
-    #     by ascending "requests" index.
-    RequestGroupValueBuilder = namedtuple(
-        "RequestGroupValueBuilder",
-        [
-            "indices",
-            "strategies",
-            "speculation_needs_probs_list",
-            "need_processed_logprobs_list",
-            "need_raw_logprobs_list",
-        ],
+    """
+    Optimized implementation with vectorized boolean operations and efficient grouping.
+
+    NB: Client code relies on request indices in returned torch.Tensor being sorted.
+    """
+    # Convert to list for efficient indexing
+    requests_list = list(requests) if not isinstance(requests, list) else requests
+    n = len(requests_list)
+
+    if n == 0:
+        return {}
+
+    seq_slots_cpu = seq_slots.cpu() if seq_slots.is_cuda else seq_slots
+    seq_slots_list = seq_slots_cpu.tolist()
+
+    strategies = [store.strategies[slot] for slot in seq_slots_list]
+
+    needs_probs = store.needs_probs[seq_slots_cpu]
+    speculation_needs_probs = store.speculation_needs_probs[seq_slots_cpu]
+    need_processed = store.need_processed[seq_slots_cpu]
+    need_raw = store.need_raw[seq_slots_cpu]
+    # Build strategy ID mapping for vectorized comparison (all on CPU)
+    unique_strategies = list(dict.fromkeys(strategies))  # Preserve order, dedupe
+    strategy_to_id = {s: idx for idx, s in enumerate(unique_strategies)}
+    strategy_ids = torch.tensor(
+        [strategy_to_id[s] for s in strategies], dtype=torch.int32, device="cpu"
     )
 
-    group_dict: dict[RequestGroupKey[GenericStrategyKeyType], RequestGroupValueBuilder] = (
-        defaultdict(lambda: RequestGroupValueBuilder([], [], [], [], []))
-    )
+    # Pre-allocate group_ids array
+    group_ids = torch.empty(n, dtype=torch.int32, device="cpu")
+    unique_keys: dict[tuple, int] = {}
+    gid = 0
 
-    for req_index, req in enumerate(requests):
-        strategy = _request_strategy(req, vocab_size=vocab_size)
-        speculation_needs_probs = (
-            # NB: This criterion needs to be consistent with the gating of rejection sampling in
-            #     process_draft_tokens.
-            TorchSampler._speculation_could_use_rejection_sampling(req, strategy)
+    # Vectorized assignment: loop over unique combinations instead of all requests
+    for sid, strategy in enumerate(unique_strategies):
+        strat_mask = strategy_ids == sid
+
+        for needs_probs_val in (False, True):
+            # Vectorized mask for this (strategy, needs_probs) group
+            mask = strat_mask & (needs_probs if needs_probs_val else ~needs_probs)
+
+            if torch.any(mask):
+                strategy_key = strategy_to_key(strategy)  # Called once per group!
+                key = (strategy_key, needs_probs_val)
+                if key not in unique_keys:
+                    unique_keys[key] = gid
+                    gid += 1
+                group_ids[mask] = unique_keys[key]  # Vectorized assignment
+
+    n_groups = len(unique_keys)
+
+    # Efficient grouping using argsort
+    sorted_order = torch.argsort(group_ids, stable=True)
+    sorted_group_ids = group_ids[sorted_order]
+    # Use prepend to detect a "change" at position 0, giving us group_starts directly
+    group_starts = torch.where(
+        torch.diff(sorted_group_ids, prepend=torch.tensor([-1], device="cpu")) != 0
+    )[0]
+    group_ends = torch.cat([group_starts[1:], torch.tensor([n], device="cpu")])
+    id_to_key = {v: k for k, v in unique_keys.items()}
+
+    # Build result dictionary efficiently
+    result: dict[RequestGroupKey, RequestGroupValue] = {}
+
+    for gid in range(n_groups):
+        start, end = group_starts[gid].item(), group_ends[gid].item()
+        group_sorted_indices = sorted_order[start:end]
+        strategy_key, needs_probs_bool = id_to_key[gid]
+
+        indices_arr = group_sorted_indices.to(torch.int32)
+        # Convert to list for Python list indexing
+        group_sorted_indices_list = group_sorted_indices.tolist()
+        group_strategies = [strategies[i] for i in group_sorted_indices_list]
+        spec_mask = speculation_needs_probs[group_sorted_indices]
+        spec_indices = group_sorted_indices[spec_mask].to(torch.int32)
+        processed_flags = need_processed[group_sorted_indices]
+        raw_flags = need_raw[group_sorted_indices]
+
+        if pin_memory:
+            indices_tensor = indices_arr.pin_memory()
+            spec_tensor = spec_indices.pin_memory()
+            processed_tensor = processed_flags.pin_memory()
+            raw_tensor = raw_flags.pin_memory()
+        else:
+            indices_tensor = indices_arr
+            spec_tensor = spec_indices
+            processed_tensor = processed_flags
+            raw_tensor = raw_flags
+
+        result[RequestGroupKey(strategy_key=strategy_key, needs_probs=needs_probs_bool)] = (
+            RequestGroupValue(
+                indices=indices_tensor,
+                strategies=group_strategies,
+                speculation_needs_probs_indices=spec_tensor,
+                need_processed_logprobs=processed_tensor,
+                need_raw_logprobs=raw_tensor,
+            )
         )
-        need_processed_logprobs = (
-            req.py_logprobs_mode == LogprobMode.PROCESSED and req.return_log_probs
-        )
-        need_raw_logprobs = req.py_logprobs_mode == LogprobMode.RAW and req.return_log_probs
-        needs_probs = speculation_needs_probs or need_processed_logprobs
-        strategy_key = strategy_to_key(strategy)
-        group_dict_entry = group_dict[
-            RequestGroupKey(strategy_key=strategy_key, needs_probs=needs_probs)
-        ]
-        group_dict_entry.indices.append(req_index)
-        group_dict_entry.strategies.append(strategy)
-        if speculation_needs_probs:
-            group_dict_entry.speculation_needs_probs_list.append(req_index)
-        group_dict_entry.need_processed_logprobs_list.append(need_processed_logprobs)
-        group_dict_entry.need_raw_logprobs_list.append(need_raw_logprobs)
-    return {
-        group_key: RequestGroupValue(
-            indices=torch.tensor(group_value.indices, pin_memory=pin_memory, dtype=torch.int32),
-            strategies=group_value.strategies,
-            speculation_needs_probs_indices=torch.tensor(
-                group_value.speculation_needs_probs_list, pin_memory=pin_memory, dtype=torch.int32
-            ),
-            need_processed_logprobs=torch.tensor(
-                group_value.need_processed_logprobs_list, pin_memory=pin_memory, dtype=torch.bool
-            ),
-            need_raw_logprobs=torch.tensor(
-                group_value.need_raw_logprobs_list, pin_memory=pin_memory, dtype=torch.bool
-            ),
-        )
-        for group_key, group_value in group_dict.items()
-    }
+
+    return result
 
 
 def add_token(
@@ -953,6 +1000,16 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         """Shape: batch_size, beam_width, sequence_length
            Usage: Stores the original tokens for each beam.
            This is used to recover the original tokens for each beam when streaming is enabled"""
+        speculation_needs_probs: torch.Tensor | None = None
+        """Shape: max_num_sequences. True if request has draft tokens and non-greedy sampling."""
+        need_processed: torch.Tensor | None = None
+        """Shape: max_num_sequences. True if logprob mode is PROCESSED and return_log_probs is set."""
+        need_raw: torch.Tensor | None = None
+        """Shape: max_num_sequences. True if logprob mode is RAW and return_log_probs is set."""
+        needs_probs: torch.Tensor | None = None
+        """Shape: max_num_sequences. True if speculation_needs_probs or need_processed."""
+        strategies: list | None = None
+        """Length: max_num_sequences. Stores cached Strategy tuple for each seq_slot."""
 
         def __post_init__(self):
             assert self.new_tokens.shape == self.finish_reasons.shape
@@ -982,6 +1039,15 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         predecessor_beams: torch.Tensor | None = None
         original_tokens: torch.Tensor | None = None
         first_finish_reasons: torch.Tensor | None = None
+
+        speculation_needs_probs = torch.empty(
+            self.max_num_sequences, device="cpu", dtype=torch.bool
+        )
+        need_processed = torch.empty(self.max_num_sequences, device="cpu", dtype=torch.bool)
+        need_raw = torch.empty(self.max_num_sequences, device="cpu", dtype=torch.bool)
+        needs_probs = torch.empty(self.max_num_sequences, device="cpu", dtype=torch.bool)
+        strategies: list = [None] * self.max_num_sequences
+
         if self._use_beam_search:
             cache_indirection = torch.empty(
                 self.CACHE_INDIRECTION_SHAPE, device="cuda", dtype=torch.int
@@ -1009,6 +1075,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             predecessor_beams=predecessor_beams,
             original_tokens=original_tokens,
             first_finish_reasons=first_finish_reasons,
+            speculation_needs_probs=speculation_needs_probs,
+            need_processed=need_processed,
+            need_raw=need_raw,
+            needs_probs=needs_probs,
+            strategies=strategies,
         )
 
     @dataclass(frozen=True, kw_only=True)
@@ -1537,7 +1608,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
 
     @override
-    def setup_sampler_step(self, scheduled_requests: ScheduledRequests):
+    def setup_sampler_step(self, scheduled_requests: ScheduledRequests, vocab_size: int):
         """Setup the sampler step for the requests
 
         Args:
@@ -1557,15 +1628,37 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     min(self.max_seq_len, request.orig_prompt_len + request.py_max_new_tokens)
                 )
                 end_ids.append(request.py_end_id if request.py_end_id is not None else -1)
+
+                # get vocab_size
+                strategy = _request_strategy(request, vocab_size=vocab_size)
+                # Cache strategy in Store (indexed by seq_slot)
+                self.store.strategies[request.py_seq_slot] = strategy
+                is_greedy = strategy == GREEDY
+                draft_len = (
+                    len(request.py_draft_tokens) if request.py_draft_tokens is not None else 0
+                )
+
+                self.store.speculation_needs_probs[request.py_seq_slot] = (
+                    draft_len > 0 and not is_greedy
+                )
+                self.store.need_processed[request.py_seq_slot] = (
+                    request.py_logprobs_mode == LogprobMode.PROCESSED and request.return_log_probs
+                )
+                self.store.need_raw[request.py_seq_slot] = (
+                    request.py_logprobs_mode == LogprobMode.RAW and request.return_log_probs
+                )
+                self.store.needs_probs[request.py_seq_slot] = (
+                    self.store.speculation_needs_probs[request.py_seq_slot]
+                    or self.store.need_processed[request.py_seq_slot]
+                )
         if len(seq_slots) > 0:
             full_list = [seq_slots, max_lens, end_ids]
             # perform only a single copy
             full_list_tensor = torch.tensor(full_list, device="cpu", dtype=torch.int32).to(
                 device="cuda", non_blocking=True
             )
-            seq_slots_tensor = full_list_tensor[0]
-            max_lens_tensor = full_list_tensor[1]
-            end_ids_tensor = full_list_tensor[2]
+
+            seq_slots_tensor, max_lens_tensor, end_ids_tensor = full_list_tensor
             self.store.max_lengths_tensor[seq_slots_tensor] = max_lens_tensor
             self.store.end_ids[seq_slots_tensor] = end_ids_tensor
 
@@ -2136,7 +2229,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         #     case there are 1 + get_draft_token_length(request) tokens per request. In the
         #     latter case, there is always only 1 token per request because draft
         #     tokens are sampled one-by-one.
-        self.setup_sampler_step(scheduled_requests)
+        self.setup_sampler_step(scheduled_requests, vocab_size=model_outputs["logits"].size(1))
         requests = scheduled_requests.all_requests()
         new_tokens = self.store.new_tokens
         seq_slots_host = torch.tensor(
@@ -2374,8 +2467,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         grouped_requests = _group_requests_by_strategy_key(
             requests,
             pin_memory=True,
-            vocab_size=logits_cuda.size(1),
             strategy_to_key=self._grouped_sampler_cls.strategy_grouping_key,
+            store=self.store,
+            seq_slots=seq_slots,
         )
         grouped_requests_with_metadata = self._add_metadata_to_grouped_requests(
             requests,
