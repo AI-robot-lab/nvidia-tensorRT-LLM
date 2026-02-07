@@ -354,5 +354,5 @@ perf/test_perf_sanity.py::test_e2e[aggr_upload-k2_thinking_fp4_2_nodes_grace_bla
 perf/test_perf_sanity.py::test_e2e[aggr_upload-k2_thinking_fp4_2_nodes_grace_blackwell-k2_thinking_fp4_tep8_32k8k] SKIP (https://nvbugs/5846166)
 perf/test_perf_sanity.py::test_e2e[disagg_upload-gb200-kimi-k2-thinking-fp4_1k1k_ctx1_dep4_gen1_dep8_eplb0_mtp0_ccb-UCX] SKIP (https://nvbugs/5846166)
 perf/test_perf_sanity.py::test_e2e[disagg_upload-gb200-kimi-k2-thinking-fp4_8k1k_ctx1_dep4_gen1_tep8_eplb0_mtp3_ccb-UCX] SKIP (https://nvbugs/5846166)
-DGX_B200-4_GPUs-AutoDeploy-1/accuracy/test_llm_api_autodeploy.py::TestNemotronMOE::test_nvfp4[2]
-DGX_B200-4_GPUs-AutoDeploy-1/accuracy/test_llm_api_autodeploy.py::TestNemotronMOE::test_nvfp4[4]
+accuracy/test_llm_api_autodeploy.py::TestNemotronMOE::test_nvfp4[2]
+accuracy/test_llm_api_autodeploy.py::TestNemotronMOE::test_nvfp4[4]
