@@ -391,6 +391,7 @@ class TestNemotronSuperV3(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
 
+    @skip_pre_blackwell
     @pytest.mark.skip_less_device_memory(80000)
     @pytest.mark.parametrize("world_size", [1, 4, 8])
     def test_nvfp4(self, world_size):
