@@ -20,8 +20,12 @@
 #include "tensorrt_llm/common/vec_dtypes.cuh"
 #include "tensorrt_llm/kernels/communicationKernels/moeAlltoAllKernels.h"
 #include "tensorrt_llm/kernels/quantization.cuh"
+#include "tensorrt_llm/runtime/utils/mpiUtils.h"
+#include "tensorrt_llm/runtime/utils/multiDeviceUtils.h"
 #include <cooperative_groups.h>
 #include <cstdint>
+#include <nccl.h>
+#include <nccl_device.h>
 #include <type_traits>
 
 TRTLLM_NAMESPACE_BEGIN
@@ -32,9 +36,7 @@ namespace kernels::moe_comm
 #define ENABLE_DEBUG_PRINT 0
 #define DISABLE_SYNC_FOR_PROFILING 0
 
-#ifndef DISABLE_TIMEOUT
-#define DISABLE_TIMEOUT 0
-#endif
+// Note: DISABLE_TIMEOUT and check_timeout removed; NCCL lsaBarrier handles synchronization.
 
 // Macros for concise launch-time specialization
 #define SWITCH_BOOL(flag, NAME, ...)                                                                                   \
@@ -145,12 +147,7 @@ namespace kernels::moe_comm
         __VA_ARGS__                                                                                                    \
     }
 
-#if DISABLE_TIMEOUT
-#define check_timeout(s) false
-#else
-// 300 * 2000 MHz - should be high enough on any GPU but will prevent a hang
-#define check_timeout(s) ((clock64() - (s)) > (300ll * 2000ll * 1000ll * 1000ll))
-#endif
+// check_timeout is no longer used -- NCCL lsaBarrier handles synchronization internally.
 
 // ============================================================================
 // Helper Functions for Expert-to-Rank Mapping
@@ -342,8 +339,7 @@ __device__ void vectorized_dispatch(uint8_t const* src_ptr, int bytes_per_token,
     }
 }
 
-__global__ void moeA2APrepareDispatchKernel(
-    int* send_counters, int* local_token_counter, int ep_size, uint32_t* flag_val_ptr)
+__global__ void moeA2APrepareDispatchKernel(int* send_counters, int* local_token_counter, int ep_size)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     // Zero send_counters
@@ -351,12 +347,10 @@ __global__ void moeA2APrepareDispatchKernel(
     {
         send_counters[idx] = 0;
     }
-    // Zero local_token_counter and increment flag_val
+    // Zero local_token_counter
     if (idx == 0)
     {
         *local_token_counter = 0;
-        // Increment flag_val for this dispatch round
-        *flag_val_ptr = *flag_val_ptr + 1;
     }
 }
 
@@ -514,53 +508,13 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
             }
 
 #if !DISABLE_SYNC_FOR_PROFILING
-            uint32_t expected_value = *ptrs.flag_val;
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-            // .acquire and .release qualifiers for fence instruction require sm_90 or higher.
-            asm volatile("fence.release.sys;");
-#else
-            asm volatile("fence.acq_rel.sys;");
-#endif
-#pragma unroll 1 // No unroll as one iter is typically enough
-            for (int target_rank = lane_id; target_rank < ep_size; target_rank += warpSize)
+            // Use NCCL LSA barrier for inter-rank synchronization.
+            // Barrier index 0 is reserved for dispatch.
+            // Only the last-token warp (one warp across all CTAs) participates.
             {
-                uint32_t* flag_addr = &ptrs.completion_flags[target_rank][rank_id];
-                asm volatile("st.relaxed.sys.u32 [%0], %1;" ::"l"(flag_addr), "r"(expected_value));
-
-#if ENABLE_DEBUG_PRINT
-                printf("dispatch: +++Rank %d setting completion flag to %d for rank %d\n", rank_id, expected_value,
-                    target_rank);
-#endif
-            }
-
-#pragma unroll 1 // No unroll
-            for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
-            {
-                bool flag_set = false;
-                auto s = clock64();
-                do
-                {
-                    uint32_t* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
-                    uint32_t flag_value;
-                    // Acquire load to ensure visibility of peer's release-store
-                    asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr));
-#if ENABLE_DEBUG_PRINT
-                    printf(
-                        "combine: ---Rank %d received completion flag from rank %d, flag_value: %d, expected_value: "
-                        "%d, address: %p\n",
-                        rank_id, peer_rank, flag_value, expected_value, flag_ptr);
-#endif
-                    flag_set = flag_value == expected_value;
-                } while (!flag_set && !check_timeout(s));
-
-                if (__builtin_expect(!flag_set, 0))
-                {
-                    printf("dispatch: ---Rank %d timed out waiting for completion flag from rank %d\n", rank_id,
-                        peer_rank);
-                    asm volatile("trap;");
-                    return;
-                }
+                ncclCoopWarp coop;
+                ncclLsaBarrierSession barrier(coop, *ptrs.dev_comm, ncclTeamTagLsa{}, /*index=*/0);
+                barrier.sync(coop, cuda::memory_order_acq_rel);
             }
 #endif
         }
@@ -570,7 +524,7 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
 void moe_a2a_prepare_dispatch_launch(MoeA2ADispatchParams const& params)
 {
     moeA2APrepareDispatchKernel<<<1, params.ep_size, 0, params.stream>>>(
-        params.send_counters, params.local_token_counter, params.ep_size, params.flag_val);
+        params.send_counters, params.local_token_counter, params.ep_size);
 }
 
 // ============================================================================
@@ -607,12 +561,8 @@ void moe_a2a_dispatch_launch(MoeA2ADispatchParams const& params)
         }
     }
 
-    // Copy completion flag pointers
-    for (int i = 0; i < params.ep_size; i++)
-    {
-        kernel_ptrs.completion_flags[i] = params.completion_flags[i];
-    }
-    kernel_ptrs.flag_val = params.flag_val;
+    // NCCL device communicator for LSA barrier
+    kernel_ptrs.dev_comm = params.dev_comm;
 
     // Copy communication tracking pointers
     kernel_ptrs.send_counters = params.send_counters;
@@ -987,14 +937,8 @@ __device__ void vectorized_combine(
 // Copy payload to recv buffer using vectorized copy; supports warp/block token mapping
 template <typename ThreadingPolicy>
 __global__ void moeA2APrepareCombineKernel(uint8_t* recv_buffer_bytes, uint8_t const* payload_bytes,
-    int bytes_per_token, int ep_size, int max_tokens_per_rank, uint32_t* flag_val_ptr, int const* recv_counters)
+    int bytes_per_token, int ep_size, int max_tokens_per_rank, int const* recv_counters)
 {
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-    {
-        // Increment flag_val for this combine round
-        *flag_val_ptr = *flag_val_ptr + 1;
-    }
-
     if (payload_bytes == nullptr)
         return;
 
@@ -1030,87 +974,16 @@ __global__ void moeA2ACombineKernel(
     const CombineKernelPointers ptrs, // Combine-specific struct, src_data_ptrs[0] is output
     int max_tokens_per_rank, int elements_per_token, int local_num_tokens, int rank_id, int ep_size)
 {
+    // Inter-rank barrier synchronization is handled by a separate barrier kernel
+    // (moe_a2a_combine_barrier_launch) launched before this kernel.
+
+    if (local_num_tokens == 0)
+        return;
+
     int local_token_idx = ThreadingPolicy::token_idx();
     int const size_per_token = elements_per_token * sizeof(T);
 
-    if (local_num_tokens == 0)
-    {
-        // Special case: If local_num_tokens == 0,
-        // we need to keep the threads where local_token_idx == 0 alive to participate in the synchronization.
-        // Other threads should return.
-        if (local_token_idx > 0)
-            return;
-    }
-    else
-    {
-        // Threads that do not have a token to process should return.
-        if (local_token_idx >= local_num_tokens)
-            return;
-    }
-
-#if !DISABLE_SYNC_FOR_PROFILING
-    // In-kernel readiness synchronization at start of combine:
-    // - One warp signals readiness to all peers with current flag_val.
-    // - The first warp of each block waits for all peers' readiness (equality), then __syncthreads.
-    bool is_first_warp = threadIdx.x / warpSize == 0;
-    if (is_first_warp)
-    {
-        int lane_id = threadIdx.x % warpSize;
-        uint32_t expected_value = *ptrs.flag_val;
-
-        if (blockIdx.x == 0)
-        {
-#pragma unroll 1 // No unroll
-            for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
-            {
-                uint32_t* flag_addr = &ptrs.completion_flags[peer_rank][rank_id];
-                asm volatile("st.relaxed.sys.u32 [%0], %1;" ::"l"(flag_addr), "r"(expected_value));
-#if ENABLE_DEBUG_PRINT
-                printf("combine: +++Rank %d setting completion flag to %d for rank %d\n", rank_id, expected_value,
-                    peer_rank);
-#endif
-            }
-        }
-
-#pragma unroll 1 // No unroll
-        for (int peer_rank = lane_id; peer_rank < ep_size; peer_rank += warpSize)
-        {
-            bool flag_set = false;
-            auto s = clock64();
-            do
-            {
-                uint32_t* flag_ptr = &ptrs.completion_flags[rank_id][peer_rank];
-                uint32_t flag_value;
-                // Acquire load to ensure visibility of peer's release-store
-                asm volatile("ld.relaxed.sys.u32 %0, [%1];" : "=r"(flag_value) : "l"(flag_ptr));
-#if ENABLE_DEBUG_PRINT
-                printf(
-                    "combine: ---Rank %d received completion flag from rank %d, flag_value: %d, expected_value: "
-                    "%d, "
-                    "address: %p\n",
-                    rank_id, peer_rank, flag_value, expected_value, flag_ptr);
-#endif
-                flag_set = flag_value == expected_value;
-            } while (!flag_set && !check_timeout(s));
-
-            if (__builtin_expect(!flag_set, 0))
-            {
-                printf("combine: ---Rank %d timed out waiting for completion flag from rank %d\n", rank_id, peer_rank);
-                asm volatile("trap;");
-                return;
-            }
-        }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        // .acquire and .release qualifiers for fence instruction require sm_90 or higher.
-        asm volatile("fence.acquire.sys;");
-#else
-        asm volatile("fence.acq_rel.sys;");
-#endif
-    }
-    __syncthreads();
-#endif
-
-    if (local_num_tokens == 0)
+    if (local_token_idx >= local_num_tokens)
         return;
 
     // Get output location for this token (using src_data_ptrs[0] as output)
@@ -1118,6 +991,26 @@ __global__ void moeA2ACombineKernel(
 
     // Accumulate across ranks in registers, then store once per segment
     vectorized_combine<TOP_K, ThreadingPolicy, T>(token_output, size_per_token, rank_id, max_tokens_per_rank, ptrs);
+}
+
+// ============================================================================
+// Combine Barrier Kernel (NCCL LSA Barrier)
+// ============================================================================
+// Separate kernel for inter-rank synchronization before combine.
+// Launched with 1 block of 32 threads (one warp) to perform the NCCL LSA barrier.
+__global__ void moeA2ACombineBarrierKernel(ncclDevComm const* dev_comm)
+{
+    // Use barrier index 1 (index 0 is used by dispatch).
+    ncclCoopWarp coop;
+    ncclLsaBarrierSession barrier(coop, *dev_comm, ncclTeamTagLsa{}, /*index=*/1);
+    barrier.sync(coop, cuda::memory_order_acq_rel);
+}
+
+void moe_a2a_combine_barrier_launch(MoeA2ACombineParams const& params)
+{
+#if !DISABLE_SYNC_FOR_PROFILING
+    moeA2ACombineBarrierKernel<<<1, 32, 0, params.stream>>>(params.dev_comm);
+#endif
 }
 
 void moe_a2a_prepare_combine_launch(MoeA2ACombineParams const& params)
@@ -1145,14 +1038,14 @@ void moe_a2a_prepare_combine_launch(MoeA2ACombineParams const& params)
         moeA2APrepareCombineKernel<BlockPolicy><<<grid_size_block, kBlockSize, 0, params.stream>>>(
             static_cast<uint8_t*>(const_cast<void*>(params.recv_buffers[params.ep_rank])),
             static_cast<uint8_t const*>(params.prepare_payload), bytes_per_token, params.ep_size,
-            params.max_tokens_per_rank, params.flag_val, params.recv_counters);
+            params.max_tokens_per_rank, params.recv_counters);
     }
     else
     {
         moeA2APrepareCombineKernel<WarpPolicy><<<grid_size_warp, kBlockSize, 0, params.stream>>>(
             static_cast<uint8_t*>(const_cast<void*>(params.recv_buffers[params.ep_rank])),
             static_cast<uint8_t const*>(params.prepare_payload), bytes_per_token, params.ep_size,
-            params.max_tokens_per_rank, params.flag_val, params.recv_counters);
+            params.max_tokens_per_rank, params.recv_counters);
     }
 }
 
@@ -1173,14 +1066,11 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
     int const kWarpsPerBlock = kBlockSize / 32; // warpSize
     int grid_size_warp = ceilDiv(params.local_num_tokens, kWarpsPerBlock);
     int grid_size_block = params.local_num_tokens;
-    // If local_num_tokens is 0, we still need to launch a minimal kernel to participate in the synchronization.
-    if (grid_size_warp == 0)
+
+    // If local_num_tokens is 0, no work to do (barrier is handled separately).
+    if (params.local_num_tokens == 0)
     {
-        grid_size_warp = 1;
-    }
-    if (grid_size_block == 0)
-    {
-        grid_size_block = 1;
+        return;
     }
 
     // Prepare kernel pointers struct for combine
@@ -1194,13 +1084,6 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params)
     {
         kernel_ptrs.recv_buffers[rank][0] = params.recv_buffers[rank];
     }
-
-    // Copy completion flag pointers
-    for (int i = 0; i < params.ep_size; i++)
-    {
-        kernel_ptrs.completion_flags[i] = params.completion_flags[i];
-    }
-    kernel_ptrs.flag_val = params.flag_val;
 
     // Copy communication tracking pointers
     kernel_ptrs.topk_target_ranks = params.topk_target_ranks;
@@ -1254,6 +1137,64 @@ void moe_a2a_sanitize_expert_ids_launch(int32_t* expert_ids, int32_t const* recv
     int grid = ceilDiv(total_tokens, kBlockSize);
     moeA2ASanitizeExpertIdsKernel<<<grid, kBlockSize, 0, stream>>>(
         expert_ids, recv_counters, ep_size, max_tokens_per_rank, top_k, invalid_id);
+}
+
+// ============================================================================
+// NCCL DevComm Lifecycle Helpers
+// ============================================================================
+
+// Static storage for the NCCL communicator used by the DevComm.
+// The NCCL comm is kept alive because ncclDevCommDestroy needs it.
+static ncclComm_t g_moeNcclComm = nullptr;
+
+ncclDevComm* create_moe_nccl_dev_comm(int ep_size, int ep_rank, int num_lsa_barriers)
+{
+    // 1. Create NCCL communicator via MPI bootstrap (collective call)
+    ncclUniqueId ncclId;
+    if (ep_rank == 0)
+    {
+        TLLM_NCCL_CHECK(ncclGetUniqueId(&ncclId));
+    }
+    tensorrt_llm::mpi::MpiComm::world().bcastValue(ncclId, 0);
+
+    ncclComm_t ncclComm;
+    TLLM_NCCL_CHECK(ncclCommInitRank(&ncclComm, ep_size, ncclId, ep_rank));
+
+    // 2. Create device communicator with LSA barrier support (collective call)
+    ncclDevCommRequirements reqs = {};
+    reqs.lsaBarrierCount = num_lsa_barriers;
+
+    ncclDevComm hostDevComm;
+    TLLM_NCCL_CHECK(ncclDevCommCreate(ncclComm, &reqs, &hostDevComm));
+
+    // 3. Copy to device memory so kernels can access it via pointer
+    ncclDevComm* deviceDevComm = nullptr;
+    TLLM_CUDA_CHECK(cudaMalloc(&deviceDevComm, sizeof(ncclDevComm)));
+    TLLM_CUDA_CHECK(cudaMemcpy(deviceDevComm, &hostDevComm, sizeof(ncclDevComm), cudaMemcpyHostToDevice));
+
+    // Store the NCCL comm so we can clean up later
+    g_moeNcclComm = ncclComm;
+
+    return deviceDevComm;
+}
+
+void destroy_moe_nccl_dev_comm(ncclDevComm* dev_comm)
+{
+    if (dev_comm != nullptr)
+    {
+        // Copy back to host for ncclDevCommDestroy
+        ncclDevComm hostDevComm;
+        cudaMemcpy(&hostDevComm, dev_comm, sizeof(ncclDevComm), cudaMemcpyDeviceToHost);
+
+        if (g_moeNcclComm != nullptr)
+        {
+            ncclDevCommDestroy(g_moeNcclComm, &hostDevComm);
+            ncclCommDestroy(g_moeNcclComm);
+            g_moeNcclComm = nullptr;
+        }
+
+        cudaFree(dev_comm);
+    }
 }
 
 } // namespace kernels::moe_comm
