@@ -553,6 +553,7 @@ def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
             max_num_sequences=test_params.max_batch_size,
             max_beam_width=test_params.max_beam_width,
             max_total_draft_tokens=0,
+            vocab_size=32000,
             disable_overlap_scheduler=True,
         ))
     max_beam_width = sampler.max_beam_width

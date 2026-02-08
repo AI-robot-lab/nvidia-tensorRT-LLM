@@ -1089,6 +1089,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         max_num_sequences: int
         max_beam_width: int
         max_total_draft_tokens: int
+        vocab_size: int
         disable_overlap_scheduler: bool = False
         disable_flashinfer_sampling: bool = False
         enable_async_worker: bool = False
@@ -1097,6 +1098,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         self.max_seq_len = args.max_seq_len
         self.max_tokens = args.max_total_draft_tokens + 1
         self.max_beam_width = args.max_beam_width
+        self.vocab_size = args.vocab_size
         # The current maximum number of topk logprobs which can be stored in the sampler's store
         self.max_topk_logprobs = self.DEFAULT_MAX_TOPK_LOGPROBS
         # The maximum number of topk logprobs for the current batch of requests
@@ -1608,7 +1610,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         )
 
     @override
-    def setup_sampler_step(self, scheduled_requests: ScheduledRequests, vocab_size: int):
+    def setup_sampler_step(self, scheduled_requests: ScheduledRequests):
         """Setup the sampler step for the requests
 
         Args:
@@ -1629,8 +1631,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 )
                 end_ids.append(request.py_end_id if request.py_end_id is not None else -1)
 
-                # get vocab_size
-                strategy = _request_strategy(request, vocab_size=vocab_size)
+                strategy = _request_strategy(request, vocab_size=self.vocab_size)
                 # Cache strategy in Store (indexed by seq_slot)
                 self.store.strategies[request.py_seq_slot] = strategy
                 is_greedy = strategy == GREEDY
@@ -2229,7 +2230,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         #     case there are 1 + get_draft_token_length(request) tokens per request. In the
         #     latter case, there is always only 1 token per request because draft
         #     tokens are sampled one-by-one.
-        self.setup_sampler_step(scheduled_requests, vocab_size=model_outputs["logits"].size(1))
+        self.setup_sampler_step(scheduled_requests)
         requests = scheduled_requests.all_requests()
         new_tokens = self.store.new_tokens
         seq_slots_host = torch.tensor(

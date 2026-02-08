@@ -44,6 +44,7 @@ def run_test(eagle_model_dir, max_seq_len, beam_width, use_dynamic_tree,
             max_total_draft_tokens=spec_config.max_total_draft_tokens,
             max_num_sequences=max_batch_size,
             max_beam_width=beam_width,
+            vocab_size=32000,
         ))
     # fill with NOT_FINISHED to ensure that all finish reasons are NOT_FINISHED
     torch_sampler.store.finish_reasons.fill_(FinishReason.NOT_FINISHED.value)
