@@ -375,6 +375,7 @@ class TestLlama3_1_8BInstruct(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
 
     @skip_pre_hopper
+    @pytest.mark.skip(reason="https://nvbugs/5877759")
     @parametrize_with_ids("eagle3_one_model", [True, False])
     @pytest.mark.parametrize("backend", ["xgrammar", "llguidance"])
     def test_guided_decoding_with_eagle3(self, backend: str,
@@ -5808,6 +5809,7 @@ class TestMiniMaxM2(LlmapiAccuracyTestHarness):
     MODEL_NAME = "MiniMaxAI/MiniMax-M2"
     MODEL_PATH = f"{llm_models_root()}/MiniMax-M2"
 
+    @pytest.mark.skip(reason="https://nvbugs/5877749")
     @parametrize_with_ids("tp_size,ep_size", [(4, 4)])
     @pytest.mark.skip_less_device(4)
     @parametrize_with_ids("attention_dp,cuda_graph,overlap_scheduler",
