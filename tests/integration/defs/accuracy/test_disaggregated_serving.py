@@ -1179,29 +1179,29 @@ class TestDeepSeekV32Exp(LlmapiAccuracyTestHarness):
         ctx_server_config["cache_transceiver_config"] = {"backend": "DEFAULT"}
         gen_server_config["cache_transceiver_config"] = {"backend": "DEFAULT"}
         ctx_server_config["kv_cache_config"] = {
-            "free_gpu_memory_fraction": 0.7,
+            "free_gpu_memory_fraction": 0.1,
             "tokens_per_block": 64,
             "dtype": "fp8"
         }
         ctx_server_config["moe_config"] = {
             "backend": "TRTLLM",
-            "max_num_tokens": 16384
+            "max_num_tokens": 8192
         }
         ctx_server_config["tensor_parallel_size"] = 4
         ctx_server_config["pipeline_parallel_size"] = 1
         ctx_server_config["moe_expert_parallel_size"] = 4
-        ctx_server_config["max_batch_size"] = 24
+        ctx_server_config["max_batch_size"] = 4
         ctx_server_config["cuda_graph_config"] = None
         ctx_server_config["enable_attention_dp"] = True
         ctx_server_config["enable_autotuner"] = False
         gen_server_config["kv_cache_config"] = {
             "tokens_per_block": 64,
-            "free_gpu_memory_fraction": 0.7,
+            "free_gpu_memory_fraction": 0.3,
             "dtype": "fp8"
         }
         gen_server_config["moe_config"] = {
             "backend": "TRTLLM",
-            "max_num_tokens": 16384
+            "max_num_tokens": 8192
         }
         gen_server_config["max_batch_size"] = 128
         gen_server_config["max_num_tokens"] = 128
