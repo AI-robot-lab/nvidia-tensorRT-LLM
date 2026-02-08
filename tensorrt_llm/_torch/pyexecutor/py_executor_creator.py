@@ -12,6 +12,8 @@ import torch
 from strenum import StrEnum
 
 import tensorrt_llm
+from tensorrt_llm._torch.pyexecutor.model_loader import (
+    ModelLoader, _construct_checkpoint_loader)
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
@@ -313,15 +315,6 @@ def create_py_executor(
         has_draft_model_engine = spec_config.spec_dec_mode.has_draft_model()
         has_spec_drafter = spec_config.spec_dec_mode.has_spec_drafter()
 
-    # chunk_unit_size may be changed to 64 when using flash mla
-    attn_runtime_features = AttentionRuntimeFeatures(
-        chunked_prefill=enable_chunked_context,
-        cache_reuse=kv_cache_config.enable_block_reuse,
-        has_speculative_draft_tokens=has_draft_model_engine or has_spec_drafter,
-        chunk_size=max_num_tokens,
-    )
-    logger.info("ATTENTION RUNTIME FEATURES: ", attn_runtime_features)
-
     mem_monitor = _ExecutorMemoryMonitor()
 
     @contextmanager
@@ -338,6 +331,23 @@ def create_py_executor(
                     vm_pools[stage] = memory_pool
                     yield
 
+    # Apply model-specific defaults before creating AttentionRuntimeFeatures
+    checkpoint_loader = _construct_checkpoint_loader(llm_args.backend,
+                                                     llm_args.checkpoint_loader,
+                                                     llm_args.checkpoint_format)
+
+    llm_args = ModelLoader.load_config_and_apply_defaults(
+        checkpoint_dir, llm_args, checkpoint_loader)
+
+    enable_chunked_context = llm_args.enable_chunked_prefill
+    kv_cache_config = llm_args.kv_cache_config
+    attn_runtime_features = AttentionRuntimeFeatures(
+        chunked_prefill=enable_chunked_context,
+        cache_reuse=kv_cache_config.enable_block_reuse,
+        has_speculative_draft_tokens=has_draft_model_engine or has_spec_drafter,
+        chunk_size=max_num_tokens,
+    )
+    logger.info("ATTENTION RUNTIME FEATURES: %s", attn_runtime_features)
     with allocation_scope(ExecutorMemoryType.MODEL_ENGINE_MAIN,
                           RestoreMode.PINNED):
         model_engine = PyTorchModelEngine(
@@ -347,6 +357,7 @@ def create_py_executor(
             attn_runtime_features=attn_runtime_features,
             dist=dist,
             spec_config=spec_config,
+            checkpoint_loader=checkpoint_loader,
         )
 
     validate_feature_combination(llm_args, model_engine, llm_args.sampler_type)

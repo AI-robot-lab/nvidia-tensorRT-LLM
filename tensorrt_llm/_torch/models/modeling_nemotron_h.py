@@ -14,9 +14,12 @@
 # limitations under the License.
 
 import re
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 
@@ -527,6 +530,12 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
     def load_weights(self, weights: Dict, weight_mapper: BaseWeightMapper):
         new_weights = weight_mapper.preprocess_weights(weights)
         super().load_weights(weights=new_weights, weight_mapper=weight_mapper)
+
+    @classmethod
+    def get_model_defaults(cls, llm_args: 'TorchLlmArgs') -> dict:
+        # TODO: Remove enable_block_reuse=False once KV cache block reuse
+        # is supported for Mamba/SSM-based models
+        return {"kv_cache_config": {"enable_block_reuse": False}}
 
 
 class NemotronHMTPDecoderLayer(NemotronHLayer):
