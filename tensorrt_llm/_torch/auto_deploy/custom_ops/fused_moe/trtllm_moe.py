@@ -13,12 +13,126 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Callable, List, Tuple
+
 import torch
 
 from tensorrt_llm._torch.auto_deploy.custom_ops.quantization.quant import (
     TRTLLM_NVFP4_SCALING_VECTOR_SIZE,
 )
+from tensorrt_llm._torch.auto_deploy.utils.mapping_utils import MappingSerializer
+from tensorrt_llm._torch.distributed.moe_alltoall import MoeAlltoAll
 from tensorrt_llm._torch.utils import ActivationType
+from tensorrt_llm.mapping import Mapping
+
+
+def _run_moe_with_alltoall(
+    x: torch.Tensor,
+    x_original_shape: Tuple[int, ...],
+    selected_experts: torch.Tensor,
+    routing_weights: torch.Tensor,
+    fc1_weights: torch.Tensor,
+    mapping_config: str,
+    kernel_fn: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, Mapping, int, int, List[torch.Tensor]],
+        torch.Tensor,
+    ],
+    extra_payloads: List[torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """
+    Execute MoE with all-to-all dispatch/combine pattern.
+
+    This helper encapsulates the common all-to-all logic:
+    1. Setup MoeAlltoAll with proper dimensions
+    2. Dispatch tokens to correct GPUs based on global expert IDs
+    3. Call the variant-specific kernel function
+    4. Combine results back to original GPUs
+
+    Args:
+        x: Input tensor (already preprocessed/quantized if needed), shape (num_tokens, hidden_size)
+        x_original_shape: Original shape before flattening (for output reshape)
+        selected_experts: Expert indices in GLOBAL coordinates, shape (num_tokens, top_k)
+        routing_weights: Routing weights, shape (num_tokens, top_k)
+        fc1_weights: FC1 weights tensor (used to determine local_num_experts from shape[0])
+        mapping_config: Serialized mapping configuration (JSON string) containing mapping + max_num_tokens
+        kernel_fn: Callable that takes (dispatched_x, dispatched_selected, dispatched_weights,
+                   mapping, max_num_tokens, top_k, dispatched_extra_payloads) and returns
+                   the kernel output tensor.
+        extra_payloads: Optional list of additional tensors to dispatch alongside x
+                        (e.g., input blockscales for NVFP4). These are dispatched and passed
+                        to kernel_fn.
+
+    Returns:
+        Output tensor reshaped to x_original_shape
+    """
+    mapping = MappingSerializer.deserialize(mapping_config)
+    max_num_tokens = MappingSerializer.get_max_num_tokens(mapping_config)
+
+    top_k = selected_experts.shape[1]
+    hidden_size = x.shape[-1]
+    x_dtype = x.dtype
+
+    # Expert weights are sharded - shape[0] gives LOCAL expert count
+    local_num_experts = fc1_weights.shape[0]
+    global_num_experts = local_num_experts * mapping.moe_ep_size
+
+    workspace_size = MoeAlltoAll.calculate_required_workspace_size(
+        mapping.moe_ep_size, top_k, max_num_tokens, hidden_size, x_dtype
+    )
+
+    # Build MoeAlltoAll (num_slots = num_experts without EPLB load balancing)
+    moe_a2a = MoeAlltoAll(
+        mapping=mapping,
+        max_num_tokens=max_num_tokens,
+        top_k=top_k,
+        num_slots=global_num_experts,  # No EPLB: num_slots == num_experts
+        workspace_size_per_rank=workspace_size,
+        num_experts=None,  # None = EPLB disabled
+    )
+
+    invalid_expert_id = global_num_experts
+
+    # Build payload list: x, selected_experts, routing_weights, + any extra payloads
+    payloads = [x.contiguous(), selected_experts.contiguous(), routing_weights.contiguous()]
+    if extra_payloads:
+        payloads.extend([p.contiguous() for p in extra_payloads])
+
+    # DISPATCH: Route tokens to correct GPUs based on global expert IDs.
+    # Use max_num_tokens as the upper bound for tokens per rank — the workspace is already
+    # sized for it. This avoids an extra allgather collective to determine the actual runtime
+    # max (the standard flow gathers token counts once in the model engine and passes them down
+    # via attn_metadata, but auto_deploy custom ops don't have access to attn_metadata).
+    recv_results = moe_a2a.dispatch(
+        selected_experts,
+        payloads,
+        max_num_tokens,
+        invalid_token_expert_id=invalid_expert_id,
+        expert_id_payload_index=1,
+    )
+
+    recv_x, recv_selected, recv_weights = recv_results[0], recv_results[1], recv_results[2]
+    dispatched_extra = [r for r in recv_results[3:]] if extra_payloads else []
+
+    dispatched_x = recv_x.reshape(-1, hidden_size)
+    dispatched_selected = recv_selected.reshape(-1, top_k)
+    dispatched_weights = recv_weights.reshape(-1, top_k)
+
+    # Call the variant-specific kernel
+    moe_out = kernel_fn(
+        dispatched_x,
+        dispatched_selected,
+        dispatched_weights,
+        mapping,
+        max_num_tokens,
+        top_k,
+        dispatched_extra,
+    )
+
+    # COMBINE: Gather full results back to original GPUs
+    moe_out = moe_out.view(mapping.moe_ep_size, max_num_tokens, hidden_size)
+    combined = moe_a2a.combine(moe_out, max_num_tokens)
+
+    return combined.view(x_original_shape)
 
 
 @torch.library.custom_op("auto_deploy::trtllm_moe_fused", mutates_args=())
@@ -30,6 +144,8 @@ def trtllm_moe_fused(
     w2_stacked_weight: torch.Tensor,
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
+    mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     x_shape = x.shape
     x = x.view(-1, x_shape[-1])
@@ -58,6 +174,67 @@ def trtllm_moe_fused(
                 f"Unsupported activation '{ActivationType(act_fn).name}' for mlp. Use 'relu2'."
             )
 
+    # Deserialize mapping and determine all-to-all mode
+    # All-to-all is used when attention-DP is enabled and experts are sharded (EP > 1)
+    mapping = MappingSerializer.deserialize(mapping_config) if mapping_config else None
+    enable_alltoall = (
+        mapping is not None and mapping.enable_attention_dp and mapping.moe_ep_size > 1
+    )
+
+    # All-to-all paradigm for attention-DP: tokens are DP-sharded, experts are EP-sharded.
+    # Expert IDs remain in GLOBAL coordinates, and MoeAlltoAll handles dispatch/combine.
+    # Alternative (enable_alltoall=False): Expert IDs localized, remote weights zeroed, all_reduce.
+    if enable_alltoall:
+
+        def kernel_fn(
+            disp_x: torch.Tensor,
+            disp_selected: torch.Tensor,
+            disp_weights: torch.Tensor,
+            mapping: Mapping,
+            max_num_tokens: int,
+            top_k: int,
+            extra_payloads: List[torch.Tensor],
+        ) -> torch.Tensor:
+            return torch.ops.trtllm.fused_moe(
+                disp_x,
+                disp_selected,
+                disp_weights,
+                fc1_expert_weights=w3_w1_stacked_weight,
+                fc1_expert_biases=None,
+                fc2_expert_weights=w2_stacked_weight,
+                fc2_expert_biases=None,
+                output_dtype=x.dtype,
+                quant_scales=quant_scales,
+                tp_size=mapping.moe_tp_size,
+                tp_rank=mapping.moe_tp_rank,
+                ep_size=mapping.moe_ep_size,
+                ep_rank=mapping.moe_ep_rank,
+                cluster_size=mapping.moe_cluster_size,
+                cluster_rank=mapping.moe_cluster_rank,
+                enable_alltoall=True,
+                tuner_num_tokens=max_num_tokens,
+                tuner_top_k=top_k,
+                activation_type=activation_type,
+                use_deepseek_fp8_block_scale=False,
+                use_w4_group_scaling=False,
+                use_int8_woq_per_channel=False,
+                use_mxfp8_act_scaling=False,
+                min_latency_mode=False,
+                use_fused_finalize=True,
+            )[0]
+
+        return _run_moe_with_alltoall(
+            x=x,
+            x_original_shape=x_shape,
+            selected_experts=selected_experts,
+            routing_weights=routing_weights,
+            fc1_weights=w3_w1_stacked_weight,
+            mapping_config=mapping_config,
+            kernel_fn=kernel_fn,
+        )
+
+    # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates (from sharding.py),
+    # routing weights for remote experts are zeroed, all_reduce is added after this op
     return torch.ops.trtllm.fused_moe(
         x,
         selected_experts,
@@ -81,6 +258,8 @@ def trtllm_moe_fused_fake(
     w2_stacked_weight: torch.Tensor,
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
+    mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
@@ -117,6 +296,8 @@ def trtllm_quant_fp8_moe_fused(
     fc2_dequant_scale: torch.Tensor,
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
+    mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     """TensorRT-LLM Cutlass FP8 (W8A8) MoE for gated and non-gated MLP.
 
@@ -176,6 +357,62 @@ def trtllm_quant_fp8_moe_fused(
     selected_experts = selected_experts.int().contiguous()
     routing_weights = routing_weights.contiguous()
 
+    # Deserialize mapping and determine all-to-all mode
+    mapping = MappingSerializer.deserialize(mapping_config) if mapping_config else None
+    enable_alltoall = (
+        mapping is not None and mapping.enable_attention_dp and mapping.moe_ep_size > 1
+    )
+
+    if enable_alltoall:
+
+        def kernel_fn(
+            disp_x: torch.Tensor,
+            disp_selected: torch.Tensor,
+            disp_weights: torch.Tensor,
+            mapping: Mapping,
+            max_num_tokens: int,
+            top_k: int,
+            extra_payloads: List[torch.Tensor],
+        ) -> torch.Tensor:
+            return torch.ops.trtllm.fused_moe(
+                disp_x,
+                disp_selected,
+                disp_weights,
+                fc1_expert_weights=fc1_expert_weights,
+                fc1_expert_biases=None,
+                fc2_expert_weights=fc2_expert_weights.contiguous(),
+                fc2_expert_biases=None,
+                output_dtype=x.dtype,
+                quant_scales=quant_scales,
+                tp_size=mapping.moe_tp_size,
+                tp_rank=mapping.moe_tp_rank,
+                ep_size=mapping.moe_ep_size,
+                ep_rank=mapping.moe_ep_rank,
+                cluster_size=mapping.moe_cluster_size,
+                cluster_rank=mapping.moe_cluster_rank,
+                enable_alltoall=True,
+                tuner_num_tokens=max_num_tokens,
+                tuner_top_k=top_k,
+                activation_type=act_fn,
+                use_deepseek_fp8_block_scale=False,
+                use_w4_group_scaling=False,
+                use_int8_woq_per_channel=False,
+                use_mxfp8_act_scaling=False,
+                min_latency_mode=False,
+                use_fused_finalize=True,
+            )[0]
+
+        return _run_moe_with_alltoall(
+            x=x_q_fp8,
+            x_original_shape=x_shape,
+            selected_experts=selected_experts,
+            routing_weights=routing_weights,
+            fc1_weights=fc1_expert_weights,
+            mapping_config=mapping_config,
+            kernel_fn=kernel_fn,
+        )
+
+    # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates.
     # Note! Outputting Float8_e4m3fn directly is not currently supported
     output = torch.ops.trtllm.fused_moe(
         x_q_fp8,
@@ -207,6 +444,8 @@ def trtllm_quant_fp8_moe_fused_fake(
     fc2_dequant_scale: torch.Tensor,
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
+    mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     _validate_mlp_style_and_act_fn(is_gated_mlp, act_fn)
     return torch.empty_like(x)
@@ -227,6 +466,8 @@ def trtllm_quant_nvfp4_moe_fused(
     fc2_alpha: torch.Tensor,
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
+    mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     """TensorRT-LLM Cutlass NVFP4 W8A8 MoE for gated and non-gated MLP.
 
@@ -288,6 +529,69 @@ def trtllm_quant_nvfp4_moe_fused(
         fc2_alpha,  # torch.float32; [E]
     ]
 
+    # Deserialize mapping and determine all-to-all mode
+    mapping = MappingSerializer.deserialize(mapping_config) if mapping_config else None
+    enable_alltoall = (
+        mapping is not None and mapping.enable_attention_dp and mapping.moe_ep_size > 1
+    )
+
+    if enable_alltoall:
+
+        def kernel_fn(
+            disp_x: torch.Tensor,
+            disp_selected: torch.Tensor,
+            disp_weights: torch.Tensor,
+            mapping: Mapping,
+            max_num_tokens: int,
+            top_k: int,
+            extra_payloads: List[torch.Tensor],
+        ) -> torch.Tensor:
+            # extra_payloads[0] is the dispatched input_blockscale
+            disp_input_sf = extra_payloads[0] if extra_payloads else None
+            return torch.ops.trtllm.fused_moe(
+                disp_x.view(torch.long),
+                disp_selected,
+                disp_weights,
+                fc1_expert_weights=fc1_expert_weights_fp4.view(torch.long),
+                fc1_expert_biases=None,
+                fc2_expert_weights=fc2_expert_weights_fp4.view(torch.long),
+                fc2_expert_biases=None,
+                output_dtype=output_dtype,
+                quant_scales=quant_scales,
+                input_sf=disp_input_sf,
+                tp_size=mapping.moe_tp_size,
+                tp_rank=mapping.moe_tp_rank,
+                ep_size=mapping.moe_ep_size,
+                ep_rank=mapping.moe_ep_rank,
+                cluster_size=mapping.moe_cluster_size,
+                cluster_rank=mapping.moe_cluster_rank,
+                enable_alltoall=True,
+                tuner_num_tokens=max_num_tokens,
+                tuner_top_k=top_k,
+                activation_type=act_fn,
+                use_deepseek_fp8_block_scale=False,
+                use_w4_group_scaling=False,
+                use_int8_woq_per_channel=False,
+                use_mxfp8_act_scaling=False,
+                min_latency_mode=False,
+                use_fused_finalize=True,
+            )[0]
+
+        # Dispatch input_blockscale alongside the quantized input
+        extra_payloads = [input_blockscale] if input_blockscale is not None else None
+
+        return _run_moe_with_alltoall(
+            x=x_q_fp4,
+            x_original_shape=x.shape,
+            selected_experts=selected_experts.to(torch.int32),
+            routing_weights=routing_weights.to(torch.float32),
+            fc1_weights=fc1_expert_weights_fp4,
+            mapping_config=mapping_config,
+            kernel_fn=kernel_fn,
+            extra_payloads=extra_payloads,
+        )
+
+    # EP WITH ALL-REDUCE PATH: Expert IDs are in LOCAL coordinates.
     trtllm_output = torch.ops.trtllm.fused_moe(
         x_q_fp4.view(torch.long),
         selected_experts.to(torch.int32),
@@ -321,5 +625,7 @@ def trtllm_quant_nvfp4_moe_fused_fake(
     fc2_alpha: torch.Tensor,
     is_gated_mlp: bool = True,
     act_fn: int = int(ActivationType.Silu),
+    mapping_config: str = "",
+    apply_routing_on_input: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(x)
