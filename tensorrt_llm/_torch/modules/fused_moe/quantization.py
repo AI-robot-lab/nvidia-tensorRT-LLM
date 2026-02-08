@@ -546,7 +546,9 @@ class FusedMoEMethodBase(ABC):
             logger.warning(
                 f"Pre-reloading weight '{param_name}' requires tensor re-creation, which will invalidate existing CUDA graphs."
             )
-            param = torch.nn.Parameter(torch.empty_like(metadata,
+            # Extract meta tensor from metadata dict
+            meta_tensor = metadata['meta']
+            param = torch.nn.Parameter(torch.empty_like(meta_tensor,
                                                         device="cuda"),
                                        requires_grad=False)
             module.register_parameter(param_name, param)
@@ -1007,42 +1009,93 @@ class DeepSeekFP8BlockScalesFusedMoEMethodDeepGemm(
                      weights: List[Dict],
                      weight_loading_mode: MoEWeightLoadingMode,
                      allow_partial_loading: bool = False):
-        if is_sm_100f():
-            expert_ids = set(module.initial_local_expert_ids)
-            if self.need_load_shared_weights(module):
-                expert_ids.update(
-                    module.layer_load_balancer.get_load_expert_ids())
-            for name in list(weights.keys()):
-                if name.endswith("weight_scale_inv"):
-                    if int(name.split(".")[0]) not in expert_ids:
-                        continue
-                    weight_name = name.replace("weight_scale_inv", "weight")
-                    logger.debug(f"Resmoothing {weight_name}")
-                    weight = weights[weight_name][:]
-                    scale = weights[name][:]
-                    weights[weight_name], weights[name] = resmooth_to_fp8_e8m0(
-                        weight, scale)
         super().load_weights(module, weights, weight_loading_mode,
                              allow_partial_loading)
 
     def post_load_weights(self, module: torch.nn.Module):
-        super().post_load_weights(module)
         if is_sm_100f():
+            # Resmooth shared experts before registering shared weights
+            if self.need_load_shared_weights(module):
+                local_shared_load_expert_ids = module.layer_load_balancer.get_load_expert_ids(
+                )
+                if getattr(module, 'local_shared_w3_w1_tensors',
+                           None) is not None:
+                    num_shared_experts = len(local_shared_load_expert_ids)
+                    logger.debug(
+                        f"Batch resmoothing {num_shared_experts} shared experts"
+                    )
+
+                    local_shared_w3_w1_tensors = getattr(
+                        module, 'local_shared_w3_w1_tensors')
+                    local_shared_w3_w1_scale_tensors = getattr(
+                        module, 'local_shared_w3_w1_scale_tensors')
+                    local_shared_w2_tensors = getattr(
+                        module, 'local_shared_w2_tensors')
+                    local_shared_w2_scale_tensors = getattr(
+                        module, 'local_shared_w2_scale_tensors')
+
+                    resmoothed_shared_w3_w1_weight, resmoothed_shared_w3_w1_scale = resmooth_to_fp8_e8m0(
+                        local_shared_w3_w1_tensors,
+                        local_shared_w3_w1_scale_tensors)
+                    transformed_shared_w3_w1_scale = transform_sf_into_required_layout(
+                        resmoothed_shared_w3_w1_scale,
+                        mn=module.w3_w1_weight.shape[1],
+                        k=module.w3_w1_weight.shape[2],
+                        recipe=(1, 128, 128),
+                        num_groups=local_shared_w3_w1_tensors.shape[0],
+                        is_sfa=False)
+                    setattr(module, 'local_shared_w3_w1_tensors',
+                            resmoothed_shared_w3_w1_weight.cpu())
+                    setattr(module, 'local_shared_w3_w1_scale_tensors',
+                            transformed_shared_w3_w1_scale.cpu())
+
+                    resmoothed_shared_w2_weight, resmoothed_shared_w2_scale = resmooth_to_fp8_e8m0(
+                        local_shared_w2_tensors, local_shared_w2_scale_tensors)
+                    transformed_shared_w2_scale = transform_sf_into_required_layout(
+                        resmoothed_shared_w2_scale,
+                        mn=module.w2_weight.shape[1],
+                        k=module.w2_weight.shape[2],
+                        recipe=(1, 128, 128),
+                        num_groups=local_shared_w2_tensors.shape[0],
+                        is_sfa=False)
+                    setattr(module, 'local_shared_w2_tensors',
+                            resmoothed_shared_w2_weight.cpu())
+                    setattr(module, 'local_shared_w2_scale_tensors',
+                            transformed_shared_w2_scale.cpu())
+
+        # Call super() after resmooth shared experts (local_shared tensors will be deleted in super().post_load_weights())
+        super().post_load_weights(module)
+
+        if is_sm_100f():
+            logger.debug("Resmoothing FP8 weights in post_load_weights")
+            resmoothed_w3_w1_weight, resmoothed_w3_w1_scale = resmooth_to_fp8_e8m0(
+                module.w3_w1_weight, module.w3_w1_weight_scaling_factor)
             transfromed_w3_w1_scale = transform_sf_into_required_layout(
-                module.quant_scales[0],
+                resmoothed_w3_w1_scale,
                 mn=module.w3_w1_weight.shape[1],
                 k=module.w3_w1_weight.shape[2],
                 recipe=(1, 128, 128),
                 num_groups=module.w3_w1_weight.shape[0],
                 is_sfa=False)
+            replace_parameter_and_save_metadata(
+                module, "w3_w1_weight",
+                nn.Parameter(resmoothed_w3_w1_weight, requires_grad=False),
+                module.rebuild_tensor_metadata)
             transformed_w3_w1_weight_scaling_factor = nn.Parameter(
                 transfromed_w3_w1_scale, requires_grad=False)
             replace_parameter_and_save_metadata(
                 module, "w3_w1_weight_scaling_factor",
                 transformed_w3_w1_weight_scaling_factor,
                 module.rebuild_tensor_metadata)
+
+            resmoothed_w2_weight, resmoothed_w2_scale = resmooth_to_fp8_e8m0(
+                module.w2_weight, module.w2_weight_scaling_factor)
+            replace_parameter_and_save_metadata(
+                module, "w2_weight",
+                nn.Parameter(resmoothed_w2_weight, requires_grad=False),
+                module.rebuild_tensor_metadata)
             transfromed_w2_scale = transform_sf_into_required_layout(
-                module.quant_scales[1],
+                resmoothed_w2_scale,
                 mn=module.w2_weight.shape[1],
                 k=module.w2_weight.shape[2],
                 recipe=(1, 128, 128),
