@@ -23,7 +23,6 @@ from tensorrt_llm._torch.auto_deploy.custom_ops.quantization.quant import (
 from tensorrt_llm._torch.auto_deploy.utils.mapping_utils import MappingSerializer
 from tensorrt_llm._torch.distributed.moe_alltoall import MoeAlltoAll
 from tensorrt_llm._torch.utils import ActivationType
-from tensorrt_llm._utils import mpi_allgather
 from tensorrt_llm.mapping import Mapping
 
 
@@ -81,14 +80,6 @@ def _run_moe_with_alltoall(
         mapping.moe_ep_size, top_k, max_num_tokens, hidden_size, x_dtype
     )
 
-    # Get runtime tokens per rank for actual dispatch/combine
-    local_tokens = int(x.shape[0])
-    all_rank_tokens = mpi_allgather(local_tokens)
-    if isinstance(all_rank_tokens, list):
-        runtime_max_tokens_per_rank = max(all_rank_tokens)
-    else:
-        runtime_max_tokens_per_rank = local_tokens
-
     # Build MoeAlltoAll (num_slots = num_experts without EPLB load balancing)
     moe_a2a = MoeAlltoAll(
         mapping=mapping,
@@ -99,23 +90,22 @@ def _run_moe_with_alltoall(
         num_experts=None,  # None = EPLB disabled
     )
 
-    # Validate and clamp expert IDs (using GLOBAL range)
     invalid_expert_id = global_num_experts
-    invalid_input_mask = (selected_experts < 0) | (selected_experts >= global_num_experts)
-    if invalid_input_mask.any():
-        selected_experts = selected_experts.clamp(0, global_num_experts - 1)
-        routing_weights = routing_weights.masked_fill(invalid_input_mask, 0.0)
 
     # Build payload list: x, selected_experts, routing_weights, + any extra payloads
     payloads = [x.contiguous(), selected_experts.contiguous(), routing_weights.contiguous()]
     if extra_payloads:
         payloads.extend([p.contiguous() for p in extra_payloads])
 
-    # DISPATCH: Route tokens to correct GPUs based on global expert IDs
+    # DISPATCH: Route tokens to correct GPUs based on global expert IDs.
+    # Use max_num_tokens as the upper bound for tokens per rank — the workspace is already
+    # sized for it. This avoids an extra allgather collective to determine the actual runtime
+    # max (the standard flow gathers token counts once in the model engine and passes them down
+    # via attn_metadata, but auto_deploy custom ops don't have access to attn_metadata).
     recv_results = moe_a2a.dispatch(
         selected_experts,
         payloads,
-        runtime_max_tokens_per_rank,
+        max_num_tokens,
         invalid_token_expert_id=invalid_expert_id,
         expert_id_payload_index=1,
     )
@@ -126,12 +116,6 @@ def _run_moe_with_alltoall(
     dispatched_x = recv_x.reshape(-1, hidden_size)
     dispatched_selected = recv_selected.reshape(-1, top_k)
     dispatched_weights = recv_weights.reshape(-1, top_k)
-
-    # Handle invalid/padding tokens from dispatch
-    invalid_mask = (dispatched_selected < 0) | (dispatched_selected >= global_num_experts)
-    if invalid_mask.any():
-        dispatched_weights = dispatched_weights.masked_fill(invalid_mask, 0.0)
-        dispatched_selected = dispatched_selected.clamp(0, global_num_experts - 1)
 
     # Call the variant-specific kernel
     moe_out = kernel_fn(
@@ -145,8 +129,8 @@ def _run_moe_with_alltoall(
     )
 
     # COMBINE: Gather full results back to original GPUs
-    moe_out = moe_out.view(mapping.moe_ep_size, runtime_max_tokens_per_rank, hidden_size)
-    combined = moe_a2a.combine(moe_out, runtime_max_tokens_per_rank)
+    moe_out = moe_out.view(mapping.moe_ep_size, max_num_tokens, hidden_size)
+    combined = moe_a2a.combine(moe_out, max_num_tokens)
 
     return combined.view(x_original_shape)
 
