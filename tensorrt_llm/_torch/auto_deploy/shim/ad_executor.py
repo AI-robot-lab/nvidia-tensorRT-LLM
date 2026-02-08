@@ -992,6 +992,7 @@ def instantiate_sampler(
             max_total_draft_tokens=max_total_draft_tokens,
             max_num_sequences=max_num_sequences,
             max_beam_width=ad_config.max_beam_width,
+            vocab_size=engine.cache_seq_interface.info.vocab_size_padded,
             disable_overlap_scheduler=ad_config.disable_overlap_scheduler,
         )
         sampler = TorchSampler(sampler_args)

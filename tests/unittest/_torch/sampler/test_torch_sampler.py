@@ -338,6 +338,7 @@ class TestStrategySelection:
                 max_num_sequences=12,
                 max_beam_width=1,
                 max_total_draft_tokens=3,
+                vocab_size=32000,
                 disable_overlap_scheduler=False,
             )
         )
@@ -693,6 +694,7 @@ class RequestCase:
             # so we can test that write_finish_reasons uses seq_slots correctly
             max_num_sequences=MAX_NUM_SEQUENCES,
             max_beam_width=1,
+            vocab_size=32000,
             disable_overlap_scheduler=False,
         )
         sampler = TorchSampler(args=sampler_args)
@@ -1181,6 +1183,7 @@ class TestBatchedSampling:
                 max_beam_width=1,  # currently the only supported value
                 max_num_sequences=num_seq_slots,
                 max_total_draft_tokens=max_draft_len,
+                vocab_size=32000,
                 disable_flashinfer_sampling=(not use_flashinfer),
                 disable_overlap_scheduler=False,
             )
